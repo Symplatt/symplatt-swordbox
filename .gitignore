@@ -1,5 +1,8 @@
+assets/
 bin/
 obj/
 dist/
 artifacts/
 *sandbox*/
+
+UPDATE.md
