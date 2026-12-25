@@ -18,6 +18,8 @@ internal sealed class FileGrid : DataGridView
     internal Func<Point, bool>? CanShowDragPreview { get; set; }
     public event Action<int>? OpenRow;
     public event Action<Point>? DropFiles;
+    public event Action? HeaderResizeStarted;
+    public event Action? HeaderResizeFinished;
     public void OpenItem(int row) => OpenRow?.Invoke(row);
 
     public FileGrid()
@@ -73,7 +75,12 @@ internal sealed class FileGrid : DataGridView
                 return;
             }
         }
+        bool headerPress = message.Msg is leftDown or doubleClick &&
+            MouseLocation(message).Y < ColumnHeadersHeight;
+        if (headerPress) HeaderResizeStarted?.Invoke();
         base.WndProc(ref message);
+        if (message.Msg == leftUp || headerPress && message.Msg == doubleClick)
+            HeaderResizeFinished?.Invoke();
     }
 
     private void MoveGesture(Point point, bool scrollAtEdge)

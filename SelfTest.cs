@@ -10,7 +10,8 @@ internal static class SelfTest
     public static void Run(string root, string[] desktops)
     {
         if (!root.Contains("sandbox", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Test requires --sandbox.");
-        if (Directory.EnumerateFileSystemEntries(desktops[0]).Any() || File.Exists(Path.Combine(root, "settings.json")))
+        if (Directory.EnumerateFileSystemEntries(desktops[0]).Any() ||
+            Directory.EnumerateFileSystemEntries(root).Any(path => path != desktops[0]))
         {
             Environment.ExitCode = 2;
             return;
@@ -90,6 +91,46 @@ internal static class SelfTest
             Check(!File.Exists(created) && File.Exists(renamed) &&
                 box.Paths.Any(path => store.ItemPath(box, path) == renamed),
                 "renaming updates the file and collection membership");
+            store.CloseBox(other);
+            box.Name = "已保存布局";
+            (box.X, box.Y, box.Width, box.Height) = (42, 76, 612, 421);
+            box.ShowCreated = box.ShowType = box.GroupByType = false;
+            box.Sort = "Modified";
+            box.Descending = true;
+            store.Config.BoxOpacity = 67;
+            store.Config.BoxesHidden = true;
+            store.SaveEditedBox(box);
+            string primary = Path.Combine(root, "settings.json");
+            string backup = Path.Combine(root, "settings.backup.json");
+            byte[] saved = File.ReadAllBytes(primary);
+            Check(saved.SequenceEqual(File.ReadAllBytes(backup)), "backup contains the latest completed edit");
+            bool Restored()
+            {
+                var copy = new Storage(root, desktops);
+                var active = copy.Config.Boxes.Single();
+                return copy.Config.ClosedBoxes.Single().Id == other.Id && copy.Config.BoxesHidden &&
+                    copy.Config.BoxOpacity == 67 && active.Name == box.Name && active.X == 42 && active.Y == 76 &&
+                    BoxLayout.FromBox(active) == BoxLayout.FromBox(box) && copy.Config.NewBoxLayout == BoxLayout.FromBox(box) &&
+                    copy.ItemPath(active, renamed) == renamed && copy.ItemPath(active, folder) == folder &&
+                    File.ReadAllBytes(primary).SequenceEqual(saved) && File.ReadAllBytes(backup).SequenceEqual(saved);
+            }
+            File.WriteAllText(primary + ".tmp", "{");
+            Check(Restored(), "unfinished write ignored without losing layout, visibility, sort, columns or file identities");
+            File.WriteAllText(primary, "{");
+            Check(Restored(), "truncated settings restored from the latest backup");
+            File.Move(primary, primary + ".missing");
+            Check(Restored(), "missing settings restored without creating an empty box");
+            File.WriteAllText(backup, "{}");
+            Check(Restored(), "healthy primary repairs an invalid backup");
+            File.WriteAllText(primary, "{}");
+            File.WriteAllText(backup, "[");
+            bool rejected = false;
+            try { _ = new Storage(root, desktops); }
+            catch (InvalidDataException) { rejected = true; }
+            Check(rejected && File.ReadAllText(primary) == "{}" && File.ReadAllText(backup) == "[" &&
+                File.Exists(renamed) && Directory.Exists(folder), "invalid copies never replaced with empty settings");
+            File.WriteAllBytes(primary, saved);
+            File.WriteAllBytes(backup, saved);
             lines.Add("ALL PASSED");
         }
         catch (Exception ex) { lines.Add("FAIL " + ex); Environment.ExitCode = 1; }

@@ -37,7 +37,7 @@ public sealed class DesktopManager : ApplicationContext
     private readonly Native.WinEventProc foregroundChanged;
     private IntPtr foregroundHook;
     private long desktopTransitionEnd;
-    public bool BoxesHidden { get; private set; }
+    public bool BoxesHidden => Store.Config.BoxesHidden;
     private int ticks;
     public DesktopManager(Storage store, EventWaitHandle stop, EventWaitHandle show, EventWaitHandle create, EventWaitHandle settings, bool createInitially, string? diagnostic, bool verification, bool allowStartupChanges)
     {
@@ -94,11 +94,14 @@ public sealed class DesktopManager : ApplicationContext
         trayMenu.Items.Add(closedMenu);
         trayMenu.Opening += (_, _) => RefreshClosedMenu();
         trayMenu.Items.Add("刷新收纳盒", null, (_, _) => RefreshDesktopBoxes(force: true));
-        var visibility = new ToolStripMenuItem("隐藏收纳盒");
+        string VisibilityText() => BoxesHidden ? "显示收纳盒" : "隐藏收纳盒";
+        var visibility = new ToolStripMenuItem(VisibilityText());
         visibility.Click += (_, _) =>
         {
-            BoxesHidden = !BoxesHidden;
-            visibility.Text = BoxesHidden ? "显示收纳盒" : "隐藏收纳盒";
+            Store.Config.BoxesHidden = !BoxesHidden;
+            try { Store.Save(); }
+            catch (Exception ex) { Store.Config.BoxesHidden = !BoxesHidden; Error(ex.Message); return; }
+            visibility.Text = VisibilityText();
             UpdateDesktopVisibility();
         };
         trayMenu.Items.Add(visibility);
@@ -149,7 +152,9 @@ public sealed class DesktopManager : ApplicationContext
             _ = form.Handle;
             if (!Verification) Native.Attach(form, form.Left, form.Top);
             form.Show();
-            form.Persist(edited: created);
+            // Existing windows may be temporarily clamped by a different monitor.
+            // Only an actual edit or creation should change the saved rectangle.
+            if (created) form.SaveBounds();
             boxes.Add(form);
             UpdateDesktopVisibility();
         }
@@ -215,7 +220,6 @@ public sealed class DesktopManager : ApplicationContext
     {
         try
         {
-            box.Persist();
             Store.CloseBox(box.Box);
             boxes.Remove(box);
             box.Dispose();
@@ -344,7 +348,6 @@ public sealed class DesktopManager : ApplicationContext
     {
         if (Stopping) return; Stopping = true; timer.Stop();
         desktopIcons?.Sync(new(StringComparer.OrdinalIgnoreCase), force: true);
-        foreach (var box in boxes) box.Persist();
         foreach (var box in boxes) box.Dispose(); boxes.Clear(); tray?.Dispose(); ExitThread();
     }
     private void WriteDiagnostic(string path)

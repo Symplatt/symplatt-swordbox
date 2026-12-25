@@ -24,6 +24,7 @@ public sealed class Box
     public bool ShowModified { get; set; } = true;
     public bool ShowCreated { get; set; } = true;
     public bool ShowType { get; set; } = true;
+    public Dictionary<string, int> ColumnWidths { get; set; } = new();
 }
 
 public sealed class Configuration
@@ -31,6 +32,7 @@ public sealed class Configuration
     public const int MinimumOpacity = 40;
     public int Schema { get; set; } = 1;
     public int BoxOpacity { get; set; } = 80;
+    public bool BoxesHidden { get; set; }
     public List<Box> Boxes { get; set; } = new();
     public List<Box> ClosedBoxes { get; set; } = new();
     public BoxLayout? NewBoxLayout { get; set; }
@@ -97,7 +99,7 @@ public sealed partial class Storage
         Root = root;
         Desktops = desktops;
         Directory.CreateDirectory(root);
-        Config = Read<Configuration>("settings.json") ?? new Configuration();
+        Config = LoadSettings();
         foreach (var box in Config.Boxes.Concat(Config.ClosedBoxes))
             box.ItemIdentities = new(box.ItemIdentities, StringComparer.OrdinalIgnoreCase);
         Journal = Read<List<RecoveryItem>>("recovery.json") ?? new();
@@ -111,19 +113,8 @@ public sealed partial class Storage
         return JsonSerializer.Deserialize<T>(File.ReadAllText(path));
     }
 
-    public void Write<T>(string name, T value)
-    {
-        string path = System.IO.Path.Combine(Root, name);
-        string tmp = path + ".tmp";
-        using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            JsonSerializer.Serialize(stream, value, Json);
-            stream.Flush(true);
-        }
-        File.Move(tmp, path, true);
-    }
-
-    public void Save() => Write("settings.json", Config);
+    internal void Write<T>(string name, T value) =>
+        WriteAtomic(name, JsonSerializer.SerializeToUtf8Bytes(value, Json));
     public Box CreateBox() => Config.NewBoxLayout?.CreateBox() ??
         (Config.Boxes.LastOrDefault() is Box previous ? BoxLayout.FromBox(previous).CreateBox() : new Box());
 

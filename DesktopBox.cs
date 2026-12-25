@@ -282,8 +282,31 @@ public sealed class DesktopBox : Form
         Files.Columns["Modified"]!.Visible = Box.ShowModified;
         Files.Columns["Created"]!.Visible = Box.ShowCreated;
         Files.Columns["Type"]!.Visible = Box.ShowType;
+        var type = Files.Columns["Type"]!;
+        type.Width = SavedWidth(type, type.Width);
+        // Record only a user edit to the header. Automatic date fitting and
+        // the fill column must not overwrite a box's preferred widths.
+        Dictionary<string, int>? beforeResize = null;
+        grid.HeaderResizeStarted += () => beforeResize = Files.Columns.Cast<DataGridViewColumn>()
+            .Where(c => c.Visible && c.Name != "Name").ToDictionary(c => c.Name, c => c.Width);
+        grid.HeaderResizeFinished += () =>
+        {
+            if (beforeResize == null) return;
+            var previous = beforeResize;
+            beforeResize = null;
+            bool changed = false;
+            foreach (var (name, width) in previous)
+            {
+                var column = Files.Columns[name]!;
+                if (column.Width == width) continue;
+                Box.ColumnWidths[name] = column.Width;
+                changed = true;
+            }
+            if (!changed) return;
+            FitDateColumns();
+            manager.Store.SaveEditedBox(Box);
+        };
         Files.SizeChanged += (_, _) => FitDateColumns();
-        Files.ColumnWidthChanged += (_, e) => { if (e.Column.Name == "Type") FitDateColumns(); };
         DpiChanged += (_, _) => FitDateColumns();
         FitDateColumns();
         Files.ColumnHeaderMouseClick += (_, e) =>
@@ -309,23 +332,27 @@ public sealed class DesktopBox : Form
         Files.MouseDown += (_, _) => Native.SetFocus(Files.Handle);
     }
 
+    private int SavedWidth(DataGridViewColumn column, int fallback) =>
+        Math.Clamp(Box.ColumnWidths.GetValueOrDefault(column.Name, fallback), column.MinimumWidth, 65536);
+
     private void FitDateColumns()
     {
         var modified = Files.Columns["Modified"]!;
         var created = Files.Columns["Created"]!;
         var type = Files.Columns["Type"]!;
-        int count = (modified.Visible ? 1 : 0) + (created.Visible ? 1 : 0);
-        if (count == 0) return;
+        if (!modified.Visible && !created.Visible) return;
         int available = Files.ClientSize.Width - Files.Columns["Name"]!.MinimumWidth -
             (type.Visible ? type.Width : 0) - SystemInformation.VerticalScrollBarWidth;
         int Measure(string text) => TextRenderer.MeasureText(text, Files.Font).Width +
             Files.DefaultCellStyle.Padding.Horizontal + 6;
         int compact = Math.Max(140, Measure("0000/00/00"));
         int full = Measure(new DateTime(2000, 12, 31, 23, 59, 59).ToString(TimestampFormat));
-        int width = available >= count * full ? Math.Max(compact, full) : compact;
+        int Required(DataGridViewColumn c) => c.Visible ? Math.Max(compact, SavedWidth(c, full)) : 0;
+        int automatic = available >= Required(modified) + Required(created) ? full : compact;
         foreach (var column in new[] { modified, created })
         {
             column.MinimumWidth = compact;
+            int width = SavedWidth(column, automatic);
             if (column.Width != width) column.Width = width;
         }
     }
@@ -677,7 +704,7 @@ public sealed class DesktopBox : Form
         }
         if (!commit || bounds == original.Bounds) return;
         if (moved) MoveCount++;
-        Persist(edited: true);
+        SaveBounds();
     }
     private void StopPointer(object? sender, MouseEventArgs e)
     {
@@ -690,14 +717,15 @@ public sealed class DesktopBox : Form
         if (manager.Verification) Opacity = BoxOpacity / 100.0;
         else if (Attached) Native.SetBoxOpacity(Handle, BoxOpacity);
     }
-    public void Persist(bool edited = false)
+    internal void SaveBounds()
     {
-        if (!IsHandleCreated || !Native.IsWindow(Handle)) return;
-        Native.GetWindowRect(Handle, out var rect);
-        int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
-        Box.X = rect.Left; Box.Y = rect.Top; Box.Width = width; Box.Height = height;
-        if (edited) manager.Store.SaveEditedBox(Box);
-        else manager.Store.Save();
+        if (!IsHandleCreated || !Native.GetWindowRect(Handle, out var rect) ||
+            rect.Bounds.Width <= 0 || rect.Bounds.Height <= 0 || Native.IsIconic(Handle))
+            throw new IOException("无法读取收纳盒位置，已保留原布局。");
+        var previous = (Box.X, Box.Y, Box.Width, Box.Height);
+        Box.X = rect.Left; Box.Y = rect.Top; Box.Width = rect.Bounds.Width; Box.Height = rect.Bounds.Height;
+        try { manager.Store.SaveEditedBox(Box); }
+        catch { (Box.X, Box.Y, Box.Width, Box.Height) = previous; throw; }
     }
     public void AttachToDesktop() { Native.GetWindowRect(Handle, out var rect); Native.Attach(this, rect.Left, rect.Top); }
     public void CaptureNativeWindow(string path)

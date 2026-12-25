@@ -95,8 +95,9 @@ internal static class Program
             if (sandbox == null) DesktopIconRecovery.Restore();
             var store = new Storage(root, desktops);
             if (args.Contains("--demo")) SeedDemo(store);
+            if (!store.HasSavedSettings && !newBox && !startup && !openSettings && !args.Contains("--observe-desktop"))
+                store.Config.Boxes.Add(store.CreateBox());
             store.PrepareCollection();
-            if (store.Config.Boxes.Count == 0 && !newBox && !startup && !openSettings && !args.Contains("--observe-desktop")) store.Config.Boxes.Add(store.CreateBox());
             if (sandbox == null) RegisterMenu();
             StartGuard(sandbox);
             bool verification = args.Contains("--verification-window");
