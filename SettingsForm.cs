@@ -5,7 +5,7 @@ using System.Windows.Forms;
 
 namespace SwordBox;
 
-internal sealed class SettingsForm : Form
+internal sealed class SettingsForm : SizedDialog
 {
     private readonly CheckBox startup;
     private bool initialStartup;
@@ -13,49 +13,50 @@ internal sealed class SettingsForm : Form
     private readonly int initialOpacity;
     private readonly Action<int> saveOpacity;
 
-    public SettingsForm(bool allowStartupChanges, Icon? icon, int opacity, Action<int> saveOpacity)
+    public SettingsForm(bool allowStartupChanges, Icon? icon, int opacity, Action<int> saveOpacity,
+        Action<int>? previewOpacity = null) : base("设置", "确定", 3)
     {
         initialOpacity = Math.Clamp(opacity, Configuration.MinimumOpacity, 100);
         this.saveOpacity = saveOpacity;
-        Text = "设置";
         if (icon != null) Icon = icon;
-        AutoScaleMode = AutoScaleMode.Dpi;
-        Font = SystemFonts.MessageBoxFont!;
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        StartPosition = FormStartPosition.CenterScreen;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        ClientSize = new Size(320, 174);
-
         initialStartup = allowStartupChanges && StartupSetting.IsEnabled();
         startup = new CheckBox
         {
             Text = "开机自启",
             AutoSize = true,
-            Location = new Point(20, 22),
+            Margin = new Padding(0, 0, 0, 18),
             Checked = initialStartup,
             Enabled = allowStartupChanges
         };
-        var transparencyLabel = new Label { Text = "收纳盒透明度", AutoSize = true, Location = new Point(20, 53) };
+        var transparencyLabel = new Label { Text = "收纳盒透明度", AutoSize = true, Margin = Padding.Empty };
         transparency = new TrackBar
         {
             AccessibleName = transparencyLabel.Text,
-            Location = new Point(15, 76),
-            Width = 235,
+            Dock = DockStyle.Top, Margin = new Padding(0, 6, 0, 12),
+            MinimumSize = new Size(272, 0),
             Maximum = 100 - Configuration.MinimumOpacity,
             Value = 100 - initialOpacity,
             TickFrequency = 10,
             LargeChange = 10
         };
-        var value = new Label { Text = $"{transparency.Value}%", AutoSize = true, Location = new Point(261, 80) };
-        transparency.ValueChanged += (_, _) => value.Text = $"{transparency.Value}%";
-        var ok = new Button { Text = "确定", Location = new Point(144, 126), Size = new Size(74, 28) };
-        var cancel = new Button { Text = "取消", Location = new Point(226, 126), Size = new Size(74, 28) };
-        ok.Click += async (_, _) => await SaveAndClose();
-        cancel.Click += (_, _) => Close();
-        AcceptButton = ok;
-        CancelButton = cancel;
-        Controls.AddRange(new Control[] { startup, transparencyLabel, transparency, value, ok, cancel });
+        var value = new Label
+        {
+            Text = $"{transparency.Value}%", AutoSize = true, Anchor = AnchorStyles.Right,
+            Margin = Padding.Empty, MinimumSize = new Size(46, 0), TextAlign = ContentAlignment.MiddleRight
+        };
+        transparency.ValueChanged += (_, _) =>
+        {
+            value.Text = $"{transparency.Value}%";
+            previewOpacity?.Invoke(100 - transparency.Value);
+        };
+        Confirm.Click += async (_, _) => await SaveAndClose();
+        Cancel.Click += (_, _) => Close();
+        Body.Controls.Add(startup, 0, 0);
+        Body.Controls.Add(transparencyLabel, 0, 1);
+        Body.Controls.Add(value, 1, 1);
+        Body.Controls.Add(transparency, 0, 2);
+        Body.SetColumnSpan(transparency, 2);
+        ResumeLayout(true);
     }
 
     private async Task SaveAndClose()

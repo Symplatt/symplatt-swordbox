@@ -36,13 +36,22 @@ internal sealed class DesktopIcons : IDisposable
             if (disposed || window != observedList || objectId != -4) return; // OBJID_CLIENT
             if (eventId is 0x8000 or 0x8001 or 0x8004 or 0x800C || eventId == 0x800B && childId > 0)
             {
-                if (childId > 0 && eventId is 0x8001 or 0x800B) Restore();
+                // Explorer expands icon labels during drag-over. Do not remove
+                // and recreate the desktop's hit region under a live drop.
+                if (eventId == 0x800B && IsDragging())
+                {
+                    nextCheck = 0;
+                    return;
+                }
+                if (childId > 0 && eventId == 0x8001) Restore();
                 InvalidateLayout();
             }
             else if (eventId is 0x8006 or 0x8007 or 0x8009) // selection, add, within
                 QueueRefresh();
         };
     }
+
+    private static bool IsDragging() => Native.IsKeyHeld(1) || Native.IsKeyHeld(2);
 
     public void InvalidateLayout(string? changedPath = null)
     {
@@ -73,7 +82,8 @@ internal sealed class DesktopIcons : IDisposable
         if (disposed) return;
         bool changed = paths.Count != collected.Count ||
             paths.Any(pair => collected.GetValueOrDefault(pair.Key) != pair.Value);
-        if (!changed && !force && (paths.Count == 0 || Environment.TickCount64 < nextCheck && RegionMatches())) return;
+        if (!changed && !force && (paths.Count == 0 || IsDragging() ||
+            Environment.TickCount64 < nextCheck && RegionMatches())) return;
         collected = paths;
         if (changed) revision++;
         Refresh();

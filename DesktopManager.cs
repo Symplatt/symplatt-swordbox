@@ -32,6 +32,8 @@ public sealed class DesktopManager : ApplicationContext
     private ToolStripMenuItem? closedMenu;
     private Icon? trayIcon;
     private SettingsForm? settingsForm;
+    private int? previewOpacity;
+    internal int CurrentOpacity => previewOpacity ?? Store.Config.BoxOpacity;
     private readonly Native.WinEventProc foregroundChanged;
     private IntPtr foregroundHook;
     private long desktopTransitionEnd;
@@ -139,7 +141,7 @@ public sealed class DesktopManager : ApplicationContext
         SyncDesktopIcons();
         timer.Tick += (_, _) => Tick(); timer.Start();
     }
-    private void ShowBox(Box box)
+    private void ShowBox(Box box, bool created = false)
     {
         var form = new DesktopBox(this, box);
         try
@@ -147,7 +149,7 @@ public sealed class DesktopManager : ApplicationContext
             _ = form.Handle;
             if (!Verification) Native.Attach(form, form.Left, form.Top);
             form.Show();
-            form.Persist();
+            form.Persist(edited: created);
             boxes.Add(form);
             UpdateDesktopVisibility();
         }
@@ -196,7 +198,7 @@ public sealed class DesktopManager : ApplicationContext
         box.X = point.X - 20;
         box.Y = point.Y - 20;
         Store.Config.Boxes.Add(box);
-        try { ShowBox(box); Store.Save(); }
+        try { ShowBox(box, created: true); }
         catch { Store.Config.Boxes.Remove(box); throw; }
     }
     public void Dissolve(DesktopBox box)
@@ -296,6 +298,12 @@ public sealed class DesktopManager : ApplicationContext
         else if (Native.IsDesktopDropTarget(window))
             source.RemoveFiles(paths);
     }
+    private void PreviewOpacity(int? opacity)
+    {
+        previewOpacity = opacity;
+        foreach (var box in boxes) box.ApplyOpacity();
+    }
+
     public void OpenSettings()
     {
         if (settingsForm == null || settingsForm.IsDisposed)
@@ -306,8 +314,8 @@ public sealed class DesktopManager : ApplicationContext
                 Store.Config.BoxOpacity = opacity;
                 try { Store.Save(); }
                 catch { Store.Config.BoxOpacity = previous; throw; }
-                foreach (var box in boxes) box.ApplyOpacity();
-            });
+            }, opacity => PreviewOpacity(opacity));
+            settingsForm.FormClosed += (_, _) => PreviewOpacity(null);
             settingsForm.Show();
         }
         if (settingsForm.WindowState == FormWindowState.Minimized)

@@ -22,9 +22,14 @@ public sealed class DesktopBox : Form
     public DataGridView Files => grid;
     private readonly ContextMenuStrip fileMenu = new();
     private ContextMenuStrip? boxMenu;
+    private ContextMenuStrip? fieldMenu;
+    private FolderDropTarget? folderDrop;
+    private const string TimestampFormat = "yyyy/MM/dd HH:mm:ss";
     private readonly DesktopManager manager;
     private readonly Panel header = new() { Dock = DockStyle.Top, Height = 42 };
     private readonly Label title = new() { AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly TextBox titleInput = new() { Visible = false, MaxLength = 40, AccessibleName = "收纳盒名称", BorderStyle = BorderStyle.None, BackColor = Color.FromArgb(46, 46, 46), ForeColor = Color.White };
+    private bool editingTitle;
     private readonly Label status = new() { Dock = DockStyle.Bottom, Height = 26, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(17, 0, 0, 0) };
     private readonly Label empty = new() { Text = "拖入桌面文件，或点击 + 新建", AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, BackColor = Table };
     private readonly Panel content = new() { Dock = DockStyle.Fill, Padding = new Padding(10, 0, 10, 0) };
@@ -33,12 +38,12 @@ public sealed class DesktopBox : Form
     internal IReadOnlyList<DesktopFile> DisplayedFiles => displayed;
     private Native.Point down;
     private Native.Rect original;
-    private bool moving;
+    private Control? pointerOwner;
     private BoxEdge resizing;
-    private readonly Timer resizeTimer = new() { Interval = 16 };
+    private readonly Timer pointerTimer = new() { Interval = 16 };
     private ResizeOutline? resizeOutline;
     private Rectangle resizeBounds;
-    public int BoxOpacity => Math.Clamp(manager.Store.Config.BoxOpacity, Configuration.MinimumOpacity, 100);
+    public int BoxOpacity => Math.Clamp(manager.CurrentOpacity, Configuration.MinimumOpacity, 100);
     public bool Attached => IsHandleCreated && Native.IsDesktopBox(Handle);
     public int MoveCount { get; private set; }
     public int MenuCount { get; private set; }
@@ -63,13 +68,24 @@ public sealed class DesktopBox : Form
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
         title.Font = new Font(Font.FontFamily, 10f, FontStyle.Bold); title.Text = box.Name;
-        title.Location = new Point(16, 0); title.Height = 42;
+        title.Location = new Point(16, 0);
+        title.Height = Math.Max(42, title.Font.Height + 6);
+        header.Height = title.Height + Math.Max(8, title.Font.Height / 3);
         add = new GlyphButton(Glyph.Add) { AccessibleName = "新建" };
-        menuButton = new GlyphButton(Glyph.Menu) { AccessibleName = "收纳盒菜单" };
+        menuButton = new GlyphButton(Glyph.Gear) { AccessibleName = "收纳盒菜单" };
         closeButton = new GlyphButton(Glyph.Close) { AccessibleName = "关闭收纳盒并恢复文件图标" };
         add.Click += (_, _) => newMenu.Show(add, new Point(0, add.Height));
         menuButton.Click += (_, _) => OpenMenu();
         closeButton.Click += (_, _) => manager.CloseBox(this);
+        titleInput.Font = title.Font;
+        titleInput.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode is not (Keys.Enter or Keys.Escape)) return;
+            e.SuppressKeyPress = true;
+            FinishRename(e.KeyCode == Keys.Enter);
+        };
+        titleInput.LostFocus += (_, _) => FinishRename(true);
+        header.Controls.Add(titleInput);
         header.Controls.Add(title); header.Controls.Add(add); header.Controls.Add(menuButton); header.Controls.Add(closeButton);
         foreach (var control in new Control[] { header, title })
         {
@@ -96,17 +112,14 @@ public sealed class DesktopBox : Form
         };
         MouseLeave += (_, _) => { if (resizing == BoxEdge.None) Cursor = Cursors.Default; };
         MouseUp += StopPointer;
-        // Non-activating desktop windows can lose capture outside their bounds.
-        resizeTimer.Tick += (_, _) =>
+        // Non-activating desktop windows may stop receiving mouse messages as
+        // soon as the cursor crosses the title bar or the resize border.
+        pointerTimer.Tick += (_, _) =>
         {
-            if (Native.IsKeyHeld((int)Keys.Escape)) FinishResize(commit: false);
-            else
-            {
-                UpdateResizeOutline();
-                if (!Native.IsKeyHeld((int)Keys.LButton)) FinishResize(commit: true);
-            }
+            if (Native.IsKeyHeld((int)Keys.Escape)) { FinishPointer(false); return; }
+            UpdatePointer();
+            if (!Native.IsKeyHeld((int)Keys.LButton)) FinishPointer(true);
         };
-
         ConfigureGrid();
         newMenu.Items.Add("文件夹", null, (_, _) => CreateItem("新建文件夹", directory: true));
         newMenu.Items.Add("文本文档", null, (_, _) => CreateItem("新建文本文档.txt"));
@@ -123,10 +136,13 @@ public sealed class DesktopBox : Form
         Resize += (_, _) =>
         {
             UpdateRegion();
-            add.SetBounds(ClientSize.Width - 116, 5, 32, 32);
-            menuButton.SetBounds(ClientSize.Width - 80, 5, 32, 32);
-            closeButton.SetBounds(ClientSize.Width - 44, 5, 32, 32);
+            int buttonTop = (title.Height - 32) / 2;
+            add.SetBounds(ClientSize.Width - 116, buttonTop, 32, 32);
+            menuButton.SetBounds(ClientSize.Width - 80, buttonTop, 32, 32);
+            closeButton.SetBounds(ClientSize.Width - 44, buttonTop, 32, 32);
             title.Width = Math.Max(80, ClientSize.Width - 148);
+            titleInput.SetBounds(title.Left + 3, (title.Height - titleInput.PreferredHeight) / 2,
+                title.Width - 6, titleInput.PreferredHeight);
             empty.Bounds = new Rectangle(12, 40, Math.Max(20, content.ClientSize.Width - 24), Math.Max(24, content.ClientSize.Height - 48));
         };
         Load += (_, _) => { OnResize(EventArgs.Empty); RefreshFiles(true); };
@@ -138,19 +154,77 @@ public sealed class DesktopBox : Form
         foreach (var target in new Control[] { this, grid, content, empty, status, header, title, add, menuButton, closeButton })
         {
             target.AllowDrop = true;
-            target.DragEnter += (_, e) => e.Effect = DesktopDropEffect(e);
-            target.DragOver += (_, e) => e.Effect = DesktopDropEffect(e);
-            target.DragDrop += (_, e) =>
-            {
-                e.Effect = DesktopDropEffect(e);
-                if (e.Effect != DragDropEffects.None && e.Data?.GetData(DataFormats.FileDrop) is string[] paths)
-                    Collect(paths.Select(path => (path, (string?)null)));
-            };
+            target.DragEnter += (_, e) => HandleDrag(e, false);
+            target.DragOver += (_, e) => HandleDrag(e, false);
+            target.DragLeave += (_, _) => ClearDropTarget();
+            target.DragDrop += (_, e) => HandleDrag(e, true);
         }
+        grid.RowPostPaint += (_, e) =>
+        {
+            if (folderDrop == null || grid.Rows[e.RowIndex].Tag != folderDrop.Folder) return;
+            var bounds = e.RowBounds;
+            bounds.Inflate(-1, -1);
+            using var pen = new Pen(Color.FromArgb(116, 169, 229), 2);
+            e.Graphics.DrawRectangle(pen, bounds);
+        };
         KeyPreview = true;
         KeyDown += (_, e) => { if (e.KeyCode == Keys.F5) RefreshFiles(true); };
         if (manager.Verification) ApplyOpacity();
-        Disposed += (_, _) => { resizeTimer.Dispose(); resizeOutline?.Dispose(); newMenu.Dispose(); fileMenu.Dispose(); boxMenu?.Dispose(); };
+        Disposed += (_, _) => { folderDrop?.Dispose(); pointerTimer.Dispose(); resizeOutline?.Dispose(); newMenu.Dispose(); fileMenu.Dispose(); boxMenu?.Dispose(); fieldMenu?.Dispose(); };
+    }
+
+    private void ClearDropTarget()
+    {
+        if (folderDrop == null) return;
+        var previous = folderDrop;
+        folderDrop = null;
+        previous.Dispose();
+        grid.Invalidate();
+    }
+
+    private void HandleDrag(DragEventArgs e, bool drop)
+    {
+        e.Effect = DragDropEffects.None;
+        try
+        {
+            if (e.Data?.GetDataPresent(DataFormats.FileDrop) != true) return;
+            var point = grid.PointToClient(new Point(e.X, e.Y));
+            int row = grid.ClientRectangle.Contains(point) ? grid.HitTest(point.X, point.Y).RowIndex : -1;
+            var folder = row >= 0 && grid.Rows[row].Tag is DesktopFile { IsFolder: true } file ? file : null;
+            // A refresh can move a different folder under the pointer. A drop
+            // may only go to the folder highlighted by the last DragOver.
+            if (folderDrop?.Folder != folder)
+            {
+                ClearDropTarget();
+                if (drop) return;
+                if (folder != null)
+                {
+                    manager.Store.RequireCurrent(Box, folder);
+                    folderDrop = new FolderDropTarget(folder, e.Data);
+                    grid.InvalidateRow(row);
+                }
+            }
+            if (folderDrop is { } target)
+            {
+                target.Over(e);
+                if (drop)
+                {
+                    manager.Store.RequireCurrent(Box, target.Folder);
+                    target.Drop(e);
+                }
+                return;
+            }
+            e.Effect = DesktopDropEffect(e);
+            if (drop && e.Effect != DragDropEffects.None && e.Data.GetData(DataFormats.FileDrop) is string[] paths)
+                Collect(paths.Select(path => (path, (string?)null)));
+        }
+        catch (Exception ex) when (ex is COMException or IOException or UnauthorizedAccessException)
+        {
+            ClearDropTarget();
+            e.Effect = DragDropEffects.None;
+            if (drop) manager.Error(ex.Message);
+        }
+        finally { if (drop) ClearDropTarget(); }
     }
     private static DragDropEffects DesktopDropEffect(DragEventArgs e)
     {
@@ -192,13 +266,10 @@ public sealed class DesktopBox : Form
             graphics.Restore(state);
             e.Handled = true;
         };
-        // Dates may wrap before the time, but must fit the full day at high DPI.
-        int dateWidth = Math.Max(140, TextRenderer.MeasureText("0000/00/00", Font).Width +
-            Files.DefaultCellStyle.Padding.Horizontal + 6);
         foreach (var (name, label) in new[] { ("Modified", "修改日期"), ("Created", "创建日期") })
             Files.Columns.Add(new DataGridViewTextBoxColumn
             {
-                Name = name, HeaderText = label, MinimumWidth = dateWidth, Width = Math.Max(dateWidth, 146),
+                Name = name, HeaderText = label,
                 SortMode = DataGridViewColumnSortMode.Programmatic
             });
         Files.Columns.Add(new DataGridViewTextBoxColumn
@@ -211,15 +282,15 @@ public sealed class DesktopBox : Form
         Files.Columns["Modified"]!.Visible = Box.ShowModified;
         Files.Columns["Created"]!.Visible = Box.ShowCreated;
         Files.Columns["Type"]!.Visible = Box.ShowType;
+        Files.SizeChanged += (_, _) => FitDateColumns();
+        Files.ColumnWidthChanged += (_, e) => { if (e.Column.Name == "Type") FitDateColumns(); };
+        DpiChanged += (_, _) => FitDateColumns();
+        FitDateColumns();
         Files.ColumnHeaderMouseClick += (_, e) =>
         {
+            if (e.Button == MouseButtons.Right) { ShowFieldMenu(); return; }
+            if (e.Button != MouseButtons.Left || e.ColumnIndex < 0) return;
             string name = Files.Columns[e.ColumnIndex].Name;
-            if (e.Button == MouseButtons.Right && name is ("Modified" or "Created" or "Type"))
-            {
-                SetColumnVisibility(name, false);
-                return;
-            }
-            if (e.Button != MouseButtons.Left) return;
             Box.Descending = Box.Sort == name && !Box.Descending; Box.Sort = name;
             manager.Store.SaveEditedBox(Box); RefreshFiles(true);
         };
@@ -236,6 +307,27 @@ public sealed class DesktopBox : Form
         fileMenu.Items.Add(new ToolStripMenuItem("删除", null, (_, _) => DeleteSelected()) { ShortcutKeyDisplayString = "Delete" });
         fileMenu.Opening += (_, e) => { if (!Selected().Any()) e.Cancel = true; };
         Files.MouseDown += (_, _) => Native.SetFocus(Files.Handle);
+    }
+
+    private void FitDateColumns()
+    {
+        var modified = Files.Columns["Modified"]!;
+        var created = Files.Columns["Created"]!;
+        var type = Files.Columns["Type"]!;
+        int count = (modified.Visible ? 1 : 0) + (created.Visible ? 1 : 0);
+        if (count == 0) return;
+        int available = Files.ClientSize.Width - Files.Columns["Name"]!.MinimumWidth -
+            (type.Visible ? type.Width : 0) - SystemInformation.VerticalScrollBarWidth;
+        int Measure(string text) => TextRenderer.MeasureText(text, Files.Font).Width +
+            Files.DefaultCellStyle.Padding.Horizontal + 6;
+        int compact = Math.Max(140, Measure("0000/00/00"));
+        int full = Measure(new DateTime(2000, 12, 31, 23, 59, 59).ToString(TimestampFormat));
+        int width = available >= count * full ? Math.Max(compact, full) : compact;
+        foreach (var column in new[] { modified, created })
+        {
+            column.MinimumWidth = compact;
+            if (column.Width != width) column.Width = width;
+        }
     }
     public void RefreshFiles(bool force = false)
     {
@@ -266,7 +358,7 @@ public sealed class DesktopBox : Form
         Files.SuspendLayout(); Files.Rows.Clear();
         foreach (var file in rows)
         {
-            int index = Files.Rows.Add(file.Name, file.Modified.ToString("yyyy/MM/dd HH:mm"), file.Created.ToString("yyyy/MM/dd HH:mm"), file.Type);
+            int index = Files.Rows.Add(file.Name, file.Modified.ToString(TimestampFormat), file.Created.ToString(TimestampFormat), file.Type);
             var row = Files.Rows[index];
             row.Tag = file; row.ContextMenuStrip = fileMenu; row.Cells[0].ToolTipText = file.Path;
         }
@@ -365,18 +457,13 @@ public sealed class DesktopBox : Form
 
     private void EditItemName(string caption, string action, string name, bool directory, Func<string, string> apply)
     {
-        using var dialog = new Form { Text = caption, ClientSize = new Size(342, 104), FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, Font = Font };
-        var input = new TextBox { Text = name, Bounds = new Rectangle(16, 16, 310, 28), MaxLength = 255, AccessibleName = "名称" };
-        var save = new Button { Text = action, DialogResult = DialogResult.OK, Bounds = new Rectangle(162, 58, 78, 28) };
-        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Bounds = new Rectangle(248, 58, 78, 28) };
-        dialog.Controls.AddRange(new Control[] { input, save, cancel });
-        dialog.AcceptButton = save; dialog.CancelButton = cancel;
-        dialog.Shown += (_, _) => input.Select(0, directory ? name.Length : Path.GetFileNameWithoutExtension(name).Length);
+        using var dialog = new NameDialog(caption, action, name, 255,
+            directory ? name.Length : Path.GetFileNameWithoutExtension(name).Length);
         while (dialog.ShowDialog(this) == DialogResult.OK)
         {
             try
             {
-                string path = apply(input.Text);
+                string path = apply(dialog.InputName);
                 manager.RefreshAll();
                 Files.ClearSelection();
                 foreach (DataGridViewRow row in Files.Rows)
@@ -393,30 +480,43 @@ public sealed class DesktopBox : Form
     }
     private void Rename()
     {
-        using var dialog = new Form { Text = "重命名收纳盒", Size = new Size(360, 150), FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterScreen, Font = Font };
-        var input = new TextBox { Text = Box.Name, Bounds = new Rectangle(16, 16, 310, 28), MaxLength = 40 };
-        var save = new Button { Text = "确定", DialogResult = DialogResult.OK, Bounds = new Rectangle(246, 58, 80, 28) };
-        dialog.Controls.Add(input); dialog.Controls.Add(save); dialog.AcceptButton = save;
-        if (dialog.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(input.Text) && input.Text.Trim() != Box.Name)
-        {
-            Box.Name = input.Text.Trim();
-            title.Text = Box.Name;
-            Text = Program.Product + " · " + Box.Name;
-            manager.Store.SaveEditedBox(Box);
-        }
+        if (IsDisposed || editingTitle) return;
+        FinishPointer(false);
+        editingTitle = true;
+        titleInput.Text = Box.Name;
+        title.Visible = false;
+        titleInput.Visible = true;
+        titleInput.BringToFront();
+        Native.SetForegroundWindow(Handle);
+        titleInput.Focus();
+        titleInput.SelectAll();
+    }
+    private void FinishRename(bool commit)
+    {
+        if (!editingTitle) return;
+        editingTitle = false;
+        string name = titleInput.Text.Trim();
+        titleInput.Visible = false;
+        title.Visible = true;
+        if (!commit || name.Length == 0 || name == Box.Name) return;
+        string previous = Box.Name;
+        Box.Name = name;
+        try { manager.Store.SaveEditedBox(Box); }
+        catch (Exception ex) { Box.Name = previous; manager.Error(ex.Message); return; }
+        title.Text = name;
+        Text = Program.Product + " · " + name;
     }
     private void OpenMenu()
     {
         MenuCount++;
+        PrepareMenu();
         boxMenu?.Dispose();
         var menu = boxMenu = new ContextMenuStrip();
         menu.Items.Add("收纳文件", null, (_, _) => PickFiles());
         menu.Items.Add("移出所选文件", null, (_, _) => RemoveSelected()).Enabled = Selected().Any();
-        menu.Items.Add("重命名", null, (_, _) => Rename());
-        var columns = new ColumnMenuItem();
-        columns.DropDownItems.Add(ColumnToggle("Modified"));
-        columns.DropDownItems.Add(ColumnToggle("Created"));
-        columns.DropDownItems.Add(ColumnToggle("Type"));
+        menu.Items.Add("重命名", null, (_, _) => BeginInvoke(Rename));
+        var columns = new ToolStripMenuItem("显示列");
+        AddFieldChoices(columns.DropDown);
         menu.Items.Add(columns);
         var groupByType = new ToolStripMenuItem("优先按类型排序") { Checked = Box.GroupByType, CheckOnClick = true };
         groupByType.CheckedChanged += (_, _) =>
@@ -431,27 +531,52 @@ public sealed class DesktopBox : Form
         if (manager.Verification) menu.Items.Add("检查桌面模式", null, (_, _) => manager.EnterDesktopVerification(this));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("解散收纳盒", null, (_, _) => manager.Dissolve(this));
-        menu.Closed += (_, _) => columns.CloseColumns();
         menu.Show(menuButton, new Point(0, menuButton.Height));
     }
     public void SetDesktopVisibility(bool visible)
     {
         if (!visible && Native.IsWindowVisible(Handle))
         {
-            FinishResize(commit: false);
+            FinishRename(true);
+            FinishPointer(commit: false);
             grid.CancelGesture();
             boxMenu?.Close();
+            fieldMenu?.Close();
             fileMenu.Close();
             newMenu.Close();
         }
         Native.SetDesktopBoxVisible(Handle, visible);
     }
-    private ToolStripMenuItem ColumnToggle(string name)
+    private void PrepareMenu()
     {
-        var column = Files.Columns[name]!;
-        var item = new ToolStripMenuItem(column.HeaderText) { Checked = column.Visible, CheckOnClick = true };
-        item.CheckedChanged += (_, _) => SetColumnVisibility(name, item.Checked);
-        return item;
+        FinishPointer(false);
+        FinishRename(true);
+        grid.CancelGesture();
+        Native.SetForegroundWindow(Handle);
+    }
+
+    private void ShowFieldMenu()
+    {
+        PrepareMenu();
+        fieldMenu?.Dispose();
+        fieldMenu = new ContextMenuStrip { ShowCheckMargin = true, ShowImageMargin = false };
+        AddFieldChoices(fieldMenu);
+        fieldMenu.Show(MousePosition);
+    }
+
+    private void AddFieldChoices(ToolStripDropDown menu)
+    {
+        menu.Closing += (_, e) =>
+        {
+            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) e.Cancel = true;
+        };
+        foreach (string name in new[] { "Type", "Created", "Modified" })
+        {
+            var column = Files.Columns[name]!;
+            var item = new ToolStripMenuItem(column.HeaderText) { Checked = column.Visible, CheckOnClick = true };
+            item.CheckedChanged += (_, _) => SetColumnVisibility(name, item.Checked);
+            menu.Items.Add(item);
+        }
     }
     private void SetColumnVisibility(string name, bool visible)
     {
@@ -464,9 +589,12 @@ public sealed class DesktopBox : Form
             case "Created": Box.ShowCreated = visible; break;
             case "Type": Box.ShowType = visible; break;
         }
-        if (!visible && Box.Sort == name) { Box.Sort = "Name"; Box.Descending = false; }
+        bool sortChanged = !visible && Box.Sort == name;
+        if (sortChanged) { Box.Sort = "Name"; Box.Descending = false; }
         manager.Store.SaveEditedBox(Box);
-        RefreshFiles(true);
+        FitDateColumns();
+        if (sortChanged) RefreshFiles(true);
+        else Files.Invalidate(true);
     }
     private BoxEdge ResizeEdge(Point p)
     {
@@ -487,26 +615,35 @@ public sealed class DesktopBox : Form
     }
     private void BeginPointer(Control control, BoxEdge edge)
     {
-        Native.GetCursorPos(out down); Native.GetWindowRect(Handle, out original);
-        moving = edge == BoxEdge.None; resizing = edge;
+        FinishPointer(false);
+        FinishRename(true);
+        grid.CancelGesture();
+        Native.SetForegroundWindow(Handle);
+        if (!Native.GetCursorPos(out down) || !Native.GetWindowRect(Handle, out original)) return;
+        pointerOwner = control;
+        resizing = edge;
+        resizeBounds = original.Bounds;
         control.Capture = true;
-        if (resizing != BoxEdge.None)
-        {
-            resizeBounds = original.Bounds;
-            resizeTimer.Start();
-        }
+        pointerTimer.Start();
     }
     private void MovePointer(object? sender, MouseEventArgs e)
     {
-        if (!moving || (MouseButtons & MouseButtons.Left) == 0) return;
-        Native.GetCursorPos(out var point);
-        int dx = point.X - down.X, dy = point.Y - down.Y;
-        manager.MoveBox(this, new Point(original.Left + dx, original.Top + dy));
+        if (pointerOwner == sender && (e.Button & MouseButtons.Left) != 0) UpdatePointer();
     }
-    private void UpdateResizeOutline()
+    private void UpdatePointer()
     {
-        Native.GetCursorPos(out var point);
+        if (pointerOwner == null || !Native.GetCursorPos(out var point)) return;
+        TrackPointer(point);
+    }
+    private void TrackPointer(Native.Point point)
+    {
         int dx = point.X - down.X, dy = point.Y - down.Y;
+        if (resizing == BoxEdge.None)
+        {
+            var proposed = new Point(original.Left + dx, original.Top + dy);
+            if (proposed != Location) manager.MoveBox(this, proposed);
+            return;
+        }
         int left = original.Left, right = original.Right, top = original.Top, bottom = original.Bottom;
         if ((resizing & BoxEdge.Left) != 0) left = Math.Min(left + dx, right - MinimumSize.Width);
         if ((resizing & BoxEdge.Right) != 0) right = Math.Max(right + dx, left + MinimumSize.Width);
@@ -519,37 +656,34 @@ public sealed class DesktopBox : Form
         resizeOutline.Bounds = bounds;
         if (!resizeOutline.Visible) resizeOutline.Show(this);
     }
-    private void FinishResize(bool commit)
+    private void FinishPointer(bool commit)
     {
-        if (resizing == BoxEdge.None) return;
+        if (pointerOwner is not Control owner) return;
+        pointerOwner = null;
+        bool moved = resizing == BoxEdge.None;
         resizing = BoxEdge.None;
-        resizeTimer.Stop();
-        Capture = false;
-        if (commit && resizeBounds != original.Bounds)
-        {
-            var bounds = resizeBounds;
-            Native.SetWindowPos(Handle, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, 0x4 | 0x10);
-            Persist(edited: true);
-        }
+        pointerTimer.Stop();
+        if (owner.Capture) owner.Capture = false;
         resizeOutline?.Hide();
+        var bounds = !commit ? original.Bounds : moved ? Bounds : resizeBounds;
+        if (bounds != Bounds)
+        {
+            // A top/left resize moves the origin. Reusing the layered window's
+            // old pixels can leave a second copy of the title and grid below it.
+            const uint noCopyBits = 0x100;
+            Native.SetWindowPos(Handle, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, 0x4 | 0x10 | noCopyBits);
+            PerformLayout();
+            Native.RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, 0x1 | 0x4 | 0x80 | 0x100 | 0x400);
+        }
+        if (!commit || bounds == original.Bounds) return;
+        if (moved) MoveCount++;
+        Persist(edited: true);
     }
     private void StopPointer(object? sender, MouseEventArgs e)
     {
-        if (e.Button != MouseButtons.Left || sender is not Control control) return;
-        if (resizing != BoxEdge.None)
-        {
-            UpdateResizeOutline();
-            FinishResize(commit: true);
-        }
-        else EndPointer(control);
-    }
-    private void EndPointer(Control control)
-    {
-        if (!moving) return;
-        MoveCount++;
-        moving = false;
-        control.Capture = false;
-        Persist(edited: true);
+        if (e.Button != MouseButtons.Left || sender != pointerOwner) return;
+        UpdatePointer();
+        FinishPointer(true);
     }
     public void ApplyOpacity()
     {
@@ -561,9 +695,8 @@ public sealed class DesktopBox : Form
         if (!IsHandleCreated || !Native.IsWindow(Handle)) return;
         Native.GetWindowRect(Handle, out var rect);
         int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
-        bool changed = Box.X != rect.Left || Box.Y != rect.Top || Box.Width != width || Box.Height != height;
         Box.X = rect.Left; Box.Y = rect.Top; Box.Width = width; Box.Height = height;
-        if (edited && changed) manager.Store.SaveEditedBox(Box);
+        if (edited) manager.Store.SaveEditedBox(Box);
         else manager.Store.Save();
     }
     public void AttachToDesktop() { Native.GetWindowRect(Handle, out var rect); Native.Attach(this, rect.Left, rect.Top); }
@@ -611,50 +744,13 @@ public sealed class DesktopBox : Form
             position.Flags |= 0x10u | 0x200u;
             Marshal.StructureToPtr(position, message.LParam, false);
         }
-        if (message.Msg == 0x21 && Attached) { message.Result = new IntPtr(3); return; }
+        if (message.Msg == 0x1F) FinishPointer(false); // WM_CANCELMODE
+        if (message.Msg == 0x21 && Attached && !editingTitle) { message.Result = new IntPtr(3); return; }
         base.WndProc(ref message);
     }
 }
 
-internal sealed class ColumnMenuItem : ToolStripMenuItem
-{
-    private bool toggling;
-
-    public ColumnMenuItem() : base("显示列")
-    {
-        DropDown.Opening += (_, e) => e.Cancel = !toggling;
-        DropDown.Closing += (_, e) =>
-        {
-            if (!toggling && Owner?.Visible == true &&
-                e.CloseReason is ToolStripDropDownCloseReason.ItemClicked or ToolStripDropDownCloseReason.CloseCalled)
-                e.Cancel = true;
-        };
-    }
-
-    protected override void OnMouseEnter(EventArgs e) { }
-    protected override void OnMouseDown(MouseEventArgs e) { }
-    protected override void OnMouseUp(MouseEventArgs e)
-    {
-        if (e.Button != MouseButtons.Left) return;
-        if (DropDown.Visible) CloseColumns();
-        else
-        {
-            toggling = true;
-            try { ShowDropDown(); }
-            finally { toggling = false; }
-        }
-    }
-
-    public void CloseColumns()
-    {
-        if (!DropDown.Visible) return;
-        toggling = true;
-        try { HideDropDown(); }
-        finally { toggling = false; }
-    }
-}
-
-internal enum Glyph { Add, Menu, Close }
+internal enum Glyph { Add, Gear, Close }
 internal sealed class GlyphButton : Control
 {
     private readonly Glyph glyph;
@@ -672,7 +768,20 @@ internal sealed class GlyphButton : Control
         if (hover) { using var b = new SolidBrush(Color.FromArgb(53, 53, 53)); g.FillEllipse(b, 2, 2, Width - 4, Height - 4); }
         using var pen = new Pen(Color.Gainsboro, 1.5f); int x = Width / 2, y = Height / 2;
         if (glyph == Glyph.Add) { g.DrawLine(pen, x - 5, y, x + 5, y); g.DrawLine(pen, x, y - 5, x, y + 5); }
-        else if (glyph == Glyph.Menu) { using var b = new SolidBrush(pen.Color); for (int i = -1; i <= 1; i++) g.FillEllipse(b, x + i * 5 - 1, y - 1, 2, 2); }
+        else if (glyph == Glyph.Gear)
+        {
+            g.TranslateTransform(x, y);
+            pen.LineJoin = LineJoin.Round;
+            var teeth = new PointF[32];
+            for (int i = 0; i < teeth.Length; i++)
+            {
+                double angle = (i - 0.5) * Math.PI / 16;
+                float radius = i % 4 < 2 ? 7.5f : 5.6f;
+                teeth[i] = new PointF(radius * (float)Math.Cos(angle), radius * (float)Math.Sin(angle));
+            }
+            g.DrawPolygon(pen, teeth);
+            g.DrawEllipse(pen, -2.5f, -2.5f, 5, 5);
+        }
         else if (glyph == Glyph.Close) { g.DrawLine(pen, x - 4, y - 4, x + 4, y + 4); g.DrawLine(pen, x + 4, y - 4, x - 4, y + 4); }
     }
 }
