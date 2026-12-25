@@ -259,7 +259,7 @@ public sealed class DesktopManager : ApplicationContext
     public void MoveBox(DesktopBox box, Point location)
     {
         var snapped = SnapBox(box, new Rectangle(location, box.Size));
-        Native.MoveOnDesktop(box.Handle, snapped.X, snapped.Y, snapped.Width, snapped.Height);
+        Native.PositionDesktopBox(box.Handle, snapped.X, snapped.Y, snapped.Width, snapped.Height);
     }
 
     internal Rectangle SnapBox(DesktopBox box, Rectangle proposed, BoxEdge resizing = BoxEdge.None)

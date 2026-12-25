@@ -671,7 +671,7 @@ public sealed class DesktopBox : Form
             // A top/left resize moves the origin. Reusing the layered window's
             // old pixels can leave a second copy of the title and grid below it.
             const uint noCopyBits = 0x100;
-            Native.SetWindowPos(Handle, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, 0x4 | 0x10 | noCopyBits);
+            Native.PositionDesktopBox(Handle, bounds.X, bounds.Y, bounds.Width, bounds.Height, noCopyBits);
             PerformLayout();
             Native.RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, 0x1 | 0x4 | 0x80 | 0x100 | 0x400);
         }

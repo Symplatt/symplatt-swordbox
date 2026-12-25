@@ -197,8 +197,7 @@ internal static class Native
         SetWindowLongPtr(hwnd, -8, IntPtr.Zero);
         SetWindowLong(hwnd, -20, (GetWindowLong(hwnd, -20) & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE);
         SetBoxOpacity(hwnd, form.BoxOpacity);
-        var after = DesktopInsertAfter(hwnd);
-        SetWindowPos(hwnd, after, screenX, screenY, form.Width, form.Height, 0x20 | 0x10 | 0x200 | (after == hwnd ? 0x4u : 0));
+        PositionDesktopBox(hwnd, screenX, screenY, form.Width, form.Height, 0x20);
         RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, 0x1 | 0x100 | 0x80 | 0x400);
     }
     public static void SetBoxOpacity(IntPtr window, int percentage)
@@ -280,10 +279,13 @@ internal static class Native
         if (FindWindowEx(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero) return true;
         return GetWindowRect(hwnd, out var rect) && Screen.AllScreens.Any(s => rect.Bounds.Contains(s.Bounds));
     }
-    public static void MoveOnDesktop(IntPtr hwnd, int screenX, int screenY, int width, int height)
+    // Passing a foreign window as hWndInsertAfter can fail with ACCESS_DENIED
+    // before our window receives WM_WINDOWPOSCHANGING. Request only the local
+    // change here. DesktopBox handles stacking in WM_WINDOWPOSCHANGING.
+    public static void PositionDesktopBox(IntPtr hwnd, int x, int y, int width, int height, uint flags = 0)
     {
-        var after = DesktopInsertAfter(hwnd);
-        SetWindowPos(hwnd, after, screenX, screenY, width, height, 0x10 | 0x200 | (after == hwnd ? 0x4u : 0));
+        const uint preserveOrder = 0x4 | 0x10 | 0x200; // NOZORDER, NOACTIVATE, NOOWNERZORDER
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, width, height, flags | preserveOrder);
     }
     public static void SetDesktopBoxVisible(IntPtr hwnd, bool show)
     {
@@ -295,11 +297,7 @@ internal static class Native
         }
         if (IsIconic(hwnd)) ShowWindow(hwnd, 4);
         if (visible) KeepAboveDesktop(hwnd);
-        else
-        {
-            var after = DesktopInsertAfter(hwnd);
-            SetWindowPos(hwnd, after, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200 | 0x40 | (after == hwnd ? 0x4u : 0));
-        }
+        else PositionDesktopBox(hwnd, 0, 0, 0, 0, 0x1 | 0x2 | 0x40);
     }
     public static void KeepAboveDesktop(IntPtr hwnd)
     {
@@ -316,7 +314,8 @@ internal static class Native
                 SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, bandChange);
                 SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, bandChange);
             }
-            else SetWindowPos(hwnd, after, 0, 0, 0, 0, positionOnly);
+            else if (!SetWindowPos(hwnd, after, 0, 0, 0, 0, positionOnly))
+                PositionDesktopBox(hwnd, 0, 0, 0, 0, 0x1 | 0x2);
         }
     }
 }
