@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace SwordBox;
@@ -22,8 +23,9 @@ public sealed class DesktopManager : ApplicationContext
     private readonly string? diagnostic;
     private readonly List<DesktopBox> boxes = new();
     private readonly List<FileSystemWatcher> watchers = new();
+    private readonly DesktopIcons? desktopIcons;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
-    private readonly DesktopIcons desktopIcons = new();
+    private readonly System.Windows.Forms.Timer desktopTransition = new() { Interval = 10 };
     private readonly Control dispatch = new();
     private NotifyIcon? tray;
     private ContextMenuStrip? trayMenu;
@@ -32,6 +34,7 @@ public sealed class DesktopManager : ApplicationContext
     private SettingsForm? settingsForm;
     private readonly Native.WinEventProc foregroundChanged;
     private IntPtr foregroundHook;
+    private long desktopTransitionEnd;
     public bool BoxesHidden { get; private set; }
     private int ticks;
     public DesktopManager(Storage store, EventWaitHandle stop, EventWaitHandle show, EventWaitHandle create, EventWaitHandle settings, bool createInitially, string? diagnostic, bool verification, bool allowStartupChanges)
@@ -44,8 +47,37 @@ public sealed class DesktopManager : ApplicationContext
         this.createInitially = createInitially;
         this.diagnostic = diagnostic;
         this.allowStartupChanges = allowStartupChanges;
+        if (allowStartupChanges) desktopIcons = new DesktopIcons(dispatch);
         Verification = verification;
-        foregroundChanged = (_, _, _, _, _, _, _) => UpdateDesktopVisibility();
+        foregroundChanged = async (_, _, window, _, _, _, _) =>
+        {
+            if (Verification || Stopping || BoxesHidden) return;
+            if (Native.IsDesktopDropTarget(window))
+            {
+                // Explorer can raise the desktop a few frames after the foreground event.
+                desktopTransitionEnd = Environment.TickCount64 + 250;
+                desktopTransition.Start();
+            }
+            else desktopTransition.Stop();
+            UpdateDesktopVisibility();
+            if (!desktopTransition.Enabled) return;
+            var handles = boxes.Where(box => !box.IsDisposed && box.IsHandleCreated).Select(box => box.Handle).ToHashSet();
+            long deadline = desktopTransitionEnd;
+            if (handles.Count > 0 && await Task.Run(() => Native.WaitForDesktopRaise(window, handles, deadline)) &&
+                desktopTransition.Enabled && desktopTransitionEnd == deadline && Native.GetForegroundWindow() == window)
+                UpdateDesktopVisibility();
+        };
+        desktopTransition.Tick += (_, _) =>
+        {
+            if (Stopping || BoxesHidden || Environment.TickCount64 >= desktopTransitionEnd)
+            {
+                desktopTransition.Stop();
+                return;
+            }
+            foreach (var box in boxes)
+                if (!box.IsDisposed && box.IsHandleCreated)
+                    Native.KeepAboveDesktop(box.Handle);
+        };
     }
     public void Start()
     {
@@ -84,10 +116,27 @@ public sealed class DesktopManager : ApplicationContext
         tray.DoubleClick += (_, _) => NewBox();
         foreach (var desktop in Store.Desktops.Where(Directory.Exists))
         {
-            var watcher = new FileSystemWatcher(desktop) { NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName };
-            watcher.Renamed += (_, e) => dispatch.BeginInvoke(() => { if (!Stopping && Store.Tracks(e.OldFullPath)) { Store.TrackRename(e.OldFullPath, e.FullPath); RefreshAll(); } });
+            var watcher = new FileSystemWatcher(desktop)
+            {
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
+                SynchronizingObject = dispatch
+            };
+            watcher.Created += (_, e) => desktopIcons?.InvalidateLayout(e.FullPath);
+            watcher.Deleted += (_, e) => desktopIcons?.InvalidateLayout(e.FullPath);
+            watcher.Renamed += (_, e) =>
+            {
+                if (Stopping) return;
+                desktopIcons?.InvalidateLayout(e.OldFullPath);
+                if (Store.Tracks(e.OldFullPath))
+                {
+                    Store.TrackRename(e.OldFullPath, e.FullPath);
+                    RefreshAll();
+                }
+            };
+            watcher.Error += (_, _) => desktopIcons?.InvalidateLayout();
             watcher.EnableRaisingEvents = true; watchers.Add(watcher);
         }
+        SyncDesktopIcons();
         timer.Tick += (_, _) => Tick(); timer.Start();
     }
     private void ShowBox(Box box)
@@ -120,7 +169,6 @@ public sealed class DesktopManager : ApplicationContext
     private void RefreshDesktopBoxes(bool force)
     {
         if (Native.DesktopHost() == IntPtr.Zero) return;
-        if (allowStartupChanges) desktopIcons.Sync(Store.Config.Boxes.SelectMany(box => box.Paths));
         foreach (var box in boxes.ToArray())
         {
             if (box.IsDisposed || !box.IsHandleCreated || !Native.IsWindow(box.Handle))
@@ -131,15 +179,14 @@ public sealed class DesktopManager : ApplicationContext
                 box.Dispose();
                 continue;
             }
-            if (!Verification && (!box.Attached || force && !BoxesHidden))
+            if (!Verification && (!box.Attached || force))
                 box.AttachToDesktop();
             box.RefreshFiles(force);
-            if (force && !BoxesHidden)
-            {
-                box.SetDesktopVisibility(true);
+            if (force && Native.IsWindowVisible(box.Handle))
                 Native.RedrawWindow(box.Handle, IntPtr.Zero, IntPtr.Zero, 0x1 | 0x100 | 0x80 | 0x400);
-            }
         }
+        SyncDesktopIcons(force);
+        if (force) UpdateDesktopVisibility();
     }
     public void NewBox()
     {
@@ -154,19 +201,23 @@ public sealed class DesktopManager : ApplicationContext
     }
     public void Dissolve(DesktopBox box)
     {
-        try { foreach (string path in box.Box.Paths.ToArray()) Store.Remove(box.Box, path); }
-        catch (Exception ex) { Error(ex.Message); return; }
-        Store.Config.Boxes.Remove(box.Box); Store.Save(); boxes.Remove(box); box.Dispose();
+        int index = Store.Config.Boxes.IndexOf(box.Box);
+        if (index < 0) return;
+        Store.Config.Boxes.RemoveAt(index);
+        try { Store.Save(); }
+        catch (Exception ex) { Store.Config.Boxes.Insert(index, box.Box); Error(ex.Message); return; }
+        boxes.Remove(box); box.Dispose();
+        SyncDesktopIcons();
     }
     public void CloseBox(DesktopBox box)
     {
         try
         {
             box.Persist();
-            var errors = Store.CloseBox(box.Box);
+            Store.CloseBox(box.Box);
             boxes.Remove(box);
             box.Dispose();
-            if (errors.Count > 0) Error(string.Join("\n", errors));
+            SyncDesktopIcons();
         }
         catch (Exception ex) { Error(ex.Message); }
     }
@@ -181,14 +232,28 @@ public sealed class DesktopManager : ApplicationContext
                 try
                 {
                     Store.ReopenBox(box);
-                    try { ShowBox(box); }
+                    try { ShowBox(box); SyncDesktopIcons(); }
                     catch { Store.CloseBox(box); throw; }
                 }
                 catch (Exception ex) { Error(ex.Message); }
             });
         menu.Enabled = menu.DropDownItems.Count != 0;
     }
-    public void RefreshAll() { foreach (var box in boxes) box.RefreshFiles(true); }
+    public void RefreshAll()
+    {
+        foreach (var box in boxes) box.RefreshFiles(true);
+        SyncDesktopIcons();
+    }
+
+    private void SyncDesktopIcons(bool force = true)
+    {
+        if (desktopIcons == null) return;
+        var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // Only suppress icons for rows that the user can actually open in a box.
+        foreach (var box in boxes)
+            foreach (var file in box.DisplayedFiles) paths[file.Path] = file.Identity;
+        desktopIcons.Sync(paths, force);
+    }
     public void MoveBox(DesktopBox box, Point location)
     {
         var snapped = SnapBox(box, new Rectangle(location, box.Size));
@@ -270,10 +335,8 @@ public sealed class DesktopManager : ApplicationContext
     public void Stop()
     {
         if (Stopping) return; Stopping = true; timer.Stop();
+        desktopIcons?.Sync(new(StringComparer.OrdinalIgnoreCase), force: true);
         foreach (var box in boxes) box.Persist();
-        if (allowStartupChanges) desktopIcons.Restore();
-        var errors = Store.RestoreAll();
-        if (errors.Count > 0) Error("恢复记录已保留：\n" + string.Join("\n", errors));
         foreach (var box in boxes) box.Dispose(); boxes.Clear(); tray?.Dispose(); ExitThread();
     }
     private void WriteDiagnostic(string path)
@@ -281,14 +344,17 @@ public sealed class DesktopManager : ApplicationContext
         var topLevel = new List<long>();
         Native.EnumWindows((hwnd, _) => { Native.GetWindowThreadProcessId(hwnd, out var pid); if (pid == Environment.ProcessId && Native.IsWindowVisible(hwnd)) topLevel.Add(hwnd.ToInt64()); return true; }, IntPtr.Zero);
         var taskbarEligible = topLevel.Where(h => (Native.GetWindowLong(new IntPtr(h), -20) & Native.WS_EX_TOOLWINDOW) == 0 && Native.GetWindow(new IntPtr(h), 4) == IntPtr.Zero).ToArray();
-        File.WriteAllText(path, JsonSerializer.Serialize(new { Version = Program.Version, Pid = Environment.ProcessId, DesktopHost = Native.DesktopHost().ToInt64(), VisibleTopLevelWindows = topLevel, TaskbarEligibleWindows = taskbarEligible, Boxes = boxes.Select(b => b.Diagnostics()).ToArray() }, new JsonSerializerOptions { WriteIndented = true }));
-        if (boxes.Count > 0 && !File.Exists(Path.ChangeExtension(path, ".png"))) boxes[0].CaptureNativeWindow(Path.ChangeExtension(path, ".png"));
+        File.WriteAllText(path, JsonSerializer.Serialize(new { Version = Program.Version, Pid = Environment.ProcessId, DesktopHost = Native.DesktopHost().ToInt64(), DesktopIcons = desktopIcons?.Status, VisibleTopLevelWindows = topLevel, TaskbarEligibleWindows = taskbarEligible, Boxes = boxes.Select(b => b.Diagnostics()).ToArray() }, new JsonSerializerOptions { WriteIndented = true }));
+        var preview = boxes.FirstOrDefault(box => box.IsHandleCreated && Native.IsWindowVisible(box.Handle));
+        if (preview != null && !File.Exists(Path.ChangeExtension(path, ".png"))) preview.CaptureNativeWindow(Path.ChangeExtension(path, ".png"));
     }
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
             timer.Dispose();
+            desktopIcons?.Dispose();
+            desktopTransition.Dispose();
             if (foregroundHook != IntPtr.Zero) Native.UnhookWinEvent(foregroundHook);
             tray?.Dispose();
             trayMenu?.Dispose();

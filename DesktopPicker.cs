@@ -7,7 +7,7 @@ namespace SwordBox;
 
 internal sealed class DesktopPicker : Form
 {
-    public string[] Chosen { get; private set; } = Array.Empty<string>();
+    public DesktopFile[] Chosen { get; private set; } = Array.Empty<DesktopFile>();
     public DesktopPicker(Storage store)
     {
         Text = "收纳桌面文件"; Size = new Size(720, 490); MinimumSize = new Size(520, 340);
@@ -30,7 +30,7 @@ internal sealed class DesktopPicker : Form
         var add = new Button { Text = "收纳所选", Width = 96 }; var cancel = new Button { Text = "取消", Width = 80, DialogResult = DialogResult.Cancel }; var all = new Button { Text = "全选", Width = 80 };
         footer.Controls.Add(add); footer.Controls.Add(cancel); footer.Controls.Add(all);
         all.Click += (_, _) => { foreach (ListViewItem item in list.Items) item.Checked = true; };
-        add.Click += (_, _) => { Chosen = list.CheckedItems.Cast<ListViewItem>().Select(i => ((DesktopFile)i.Tag!).Path).ToArray(); if (Chosen.Length > 0) DialogResult = DialogResult.OK; };
+        add.Click += (_, _) => { Chosen = list.CheckedItems.Cast<ListViewItem>().Select(i => (DesktopFile)i.Tag!).ToArray(); if (Chosen.Length > 0) DialogResult = DialogResult.OK; };
         CancelButton = cancel; AcceptButton = add;
         var space = new Panel { Dock = DockStyle.Top, Height = 12 };
         Controls.Add(list); Controls.Add(space); Controls.Add(search); Controls.Add(footer); Fill();

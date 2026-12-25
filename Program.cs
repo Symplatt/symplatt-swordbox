@@ -14,7 +14,7 @@ namespace SwordBox;
 internal static class Program
 {
     public const string Product = "辛普莱特的万剑匣";
-    public const string Version = "1.8.5";
+    public static readonly string Version = typeof(Program).Assembly.GetName().Version!.ToString(3);
     private const string MenuKey = @"Software\Classes\DesktopBackground\Shell\Symplatt.SwordBox";
     private const string LegacyMenuKey = @"Software\Classes\DesktopBackground\Shell\Simplicit.SwordBox";
     private const string OldMenuKey = @"Software\Classes\Directory\Background\shell\Simplicit.SwordBox";
@@ -37,6 +37,7 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         string? sandbox = Value(args, "--sandbox");
+        if (sandbox != null) sandbox = Path.GetFullPath(sandbox);
         bool startup = args.Contains("--startup");
         bool newBox = args.Contains("--new-box");
         bool openSettings = args.Contains("--settings");
@@ -54,7 +55,7 @@ internal static class Program
             using var guardLock = new Mutex(false, mutexName);
             if (Acquire(guardLock, 5000))
             {
-                try { new Storage(root, desktops).RestoreAll(); if (sandbox == null) new DesktopIcons().Restore(); } catch (Exception ex) { Log(root, ex); }
+                try { if (sandbox == null) DesktopIconRecovery.Restore(); } catch (Exception ex) { Log(root, ex); }
                 finally { guardLock.ReleaseMutex(); }
             }
             return;
@@ -71,7 +72,12 @@ internal static class Program
         {
             stop.Set();
             if (!Acquire(mutex, 15000)) { MessageBox.Show("请从托盘退出万剑匣后重试。", Product); return; }
-            try { var errors = new Storage(root, desktops).RestoreAll(); if (errors.Count > 0) MessageBox.Show(string.Join("\n", errors), Product); }
+            try
+            {
+                if (sandbox == null) DesktopIconRecovery.Restore();
+                var errors = new Storage(root, desktops).RestoreAll();
+                if (errors.Count > 0) MessageBox.Show(string.Join("\n", errors), Product);
+            }
             finally { mutex.ReleaseMutex(); }
             return;
         }
@@ -86,10 +92,10 @@ internal static class Program
         DesktopManager? manager = null;
         try
         {
+            if (sandbox == null) DesktopIconRecovery.Restore();
             var store = new Storage(root, desktops);
-            var errors = store.RestoreAll();
-            if (errors.Count > 0) throw new IOException(string.Join("\n", errors));
             if (args.Contains("--demo")) SeedDemo(store);
+            store.PrepareCollection();
             if (store.Config.Boxes.Count == 0 && !newBox && !startup && !openSettings && !args.Contains("--observe-desktop")) store.Config.Boxes.Add(store.CreateBox());
             if (sandbox == null) RegisterMenu();
             StartGuard(sandbox);
@@ -110,7 +116,6 @@ internal static class Program
         finally
         {
             manager?.Dispose();
-            try { new Storage(root, desktops).RestoreAll(); } catch (Exception ex) { Log(root, ex); }
             mutex.ReleaseMutex();
         }
     }
@@ -204,6 +209,7 @@ internal static class Program
             info.CreationTime = new DateTime(2026, 10, 20 + i, 9, 10 + i, 0);
             info.LastWriteTime = new DateTime(2026, 10, 27, 10 + i, 20 + i, 0);
             if (!box.Paths.Contains(path)) box.Paths.Add(path);
+            box.ItemIdentities[path] = Native.Identity(path);
         }
         store.Save();
     }

@@ -17,6 +17,7 @@ public sealed class Box
     public double Width { get; set; } = 970;
     public double Height { get; set; } = 390;
     public List<string> Paths { get; set; } = new();
+    public Dictionary<string, string> ItemIdentities { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string Sort { get; set; } = "Name";
     public bool Descending { get; set; }
     public bool GroupByType { get; set; } = true;
@@ -55,20 +56,24 @@ public sealed class RecoveryItem
     public string Identity { get; set; } = "";
     public string? StoredPath { get; set; }
     public string? ReturnPath { get; set; }
+    public bool? StoredReady { get; set; }
 }
 
 public sealed class DesktopFile
 {
     public string Path { get; }
+    public string Identity { get; }
     public string Name { get; }
     public bool IsFolder { get; }
     public DateTime Modified { get; }
     public DateTime Created { get; }
     public string Type { get; }
     public Image? Icon { get; }
-    public DesktopFile(string path)
+    public DesktopFile(string path, string? identity = null)
     {
         Path = path;
+        Identity = identity ?? Native.Identity(path);
+        if (Identity.Length == 0) throw new IOException("无法确认文件身份。");
         Name = System.IO.Path.GetFileName(path);
         IsFolder = Directory.Exists(path);
         FileSystemInfo info = IsFolder ? new DirectoryInfo(path) : new FileInfo(path);
@@ -78,14 +83,13 @@ public sealed class DesktopFile
     }
 }
 
-public sealed class Storage
+public sealed partial class Storage
 {
     public const FileAttributes Mask = FileAttributes.Hidden | FileAttributes.System;
     public string Root { get; }
     public string[] Desktops { get; }
     public Configuration Config { get; }
     public List<RecoveryItem> Journal { get; private set; }
-    public event Action<string>? Renamed;
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
 
     public Storage(string root, string[] desktops)
@@ -94,6 +98,8 @@ public sealed class Storage
         Desktops = desktops;
         Directory.CreateDirectory(root);
         Config = Read<Configuration>("settings.json") ?? new Configuration();
+        foreach (var box in Config.Boxes.Concat(Config.ClosedBoxes))
+            box.ItemIdentities = new(box.ItemIdentities, StringComparer.OrdinalIgnoreCase);
         Journal = Read<List<RecoveryItem>>("recovery.json") ?? new();
     }
 
@@ -128,32 +134,28 @@ public sealed class Storage
         try { Save(); }
         catch { Config.NewBoxLayout = previous; throw; }
     }
-    private void SaveJournal() => Write("recovery.json", Journal);
-    private RecoveryItem? FindEntry(string path) =>
-        Journal.FirstOrDefault(item => string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase));
-    public string ItemPath(string path) => FindEntry(path)?.StoredPath ?? path;
+    public string? ItemPath(Box box, string path) =>
+        box.ItemIdentities.TryGetValue(path, out var id) && id.Length > 0 && IsDesktop(path) &&
+        Native.Identity(path) == id ? path : null;
+
+    internal void RequireCurrent(Box box, DesktopFile file)
+    {
+        if (!Config.Boxes.Contains(box) || !box.ItemIdentities.TryGetValue(file.Path, out var id) ||
+            id != file.Identity || ItemPath(box, file.Path) == null)
+            throw new IOException("项目已变化，请刷新收纳盒后重新选择。");
+    }
     private static bool Exists(string path) => File.Exists(path) || Directory.Exists(path);
     public bool IsDesktop(string path) => Desktops.Any(d => string.Equals(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path)), d.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
-    public bool Collected(string path) => Config.Boxes.Any(b => b.Paths.Contains(path, StringComparer.OrdinalIgnoreCase));
-    public bool Tracks(string path) => Collected(path) ||
-        Config.ClosedBoxes.Any(b => b.Paths.Contains(path, StringComparer.OrdinalIgnoreCase));
+    public bool Collected(string path) => Config.Boxes.Any(b => ItemPath(b, path) != null);
+    public bool Tracks(string path) => Config.Boxes.Concat(Config.ClosedBoxes)
+        .Any(b => b.Paths.Contains(path, StringComparer.OrdinalIgnoreCase));
 
-    public List<string> CloseBox(Box box)
-    {
-        MoveBox(box, Config.Boxes, Config.ClosedBoxes);
-        var errors = new List<string>();
-        foreach (string path in box.Paths.ToArray())
-        {
-            try { Restore(path); }
-            catch (Exception ex) { errors.Add(Path.GetFileName(path) + "：" + ex.Message); }
-        }
-        return errors;
-    }
+    public void CloseBox(Box box) => MoveBox(box, Config.Boxes, Config.ClosedBoxes);
 
     public void ReopenBox(Box box)
     {
         if (!Config.ClosedBoxes.Contains(box)) return;
-        var conflict = box.Paths.FirstOrDefault(Collected);
+        var conflict = box.Paths.FirstOrDefault(path => ItemPath(box, path) != null && Collected(path));
         if (conflict != null)
             throw new IOException(Path.GetFileName(conflict) + " 已在另一个收纳盒中，请先从那里移出。");
 
@@ -189,17 +191,18 @@ public sealed class Storage
         }
     }
 
-    private static void MoveItem(string from, string to)
+    public void PrepareCollection()
     {
-        if (Directory.Exists(from)) Directory.Move(from, to);
-        else File.Move(from, to);
-    }
-
-    private void ForgetEntry(RecoveryItem item)
-    {
-        Journal.Remove(item);
-        try { SaveJournal(); }
-        catch { Journal.Add(item); throw; }
+        if (Config.Schema >= 2) return;
+        // A path alone cannot prove that a file survived an upgrade. Keep those
+        // records for explicit reselection, never bind them to a replacement.
+        foreach (var box in Config.Boxes.Concat(Config.ClosedBoxes))
+            foreach (string path in box.Paths)
+                if (IsDesktop(path) && FindEntry(path) is { Identity.Length: > 0 } entry &&
+                    Native.Identity(path) == entry.Identity)
+                    box.ItemIdentities[path] = entry.Identity;
+        Config.Schema = 2;
+        Save();
     }
 
     private static string ValidateName(string name)
@@ -212,13 +215,15 @@ public sealed class Storage
         return name;
     }
 
-    public string RenameItem(string path, string name)
+    public string RenameItem(Box box, DesktopFile file, string name)
     {
+        RequireCurrent(box, file);
+        string path = file.Path;
         string target = Path.Combine(Path.GetDirectoryName(path)!, ValidateName(name));
         if (target == path) return path;
-        if (!string.Equals(path, target, StringComparison.OrdinalIgnoreCase) && (Exists(target) || Tracks(target)))
+        if (!string.Equals(path, target, StringComparison.OrdinalIgnoreCase) && Exists(target))
             throw new IOException("已有同名项目。");
-        MoveItem(path, target);
+        Native.MoveKnownItem(path, target, file.Identity);
         TrackRename(path, target);
         return target;
     }
@@ -226,44 +231,61 @@ public sealed class Storage
     public string CreateItem(Box box, string name, bool directory)
     {
         string path = Path.Combine(Desktops[0], ValidateName(name));
-        if (Tracks(path) || FindEntry(path) != null || Exists(path))
+        if (Exists(path))
             throw new IOException("桌面或收纳盒中已有同名项目。");
-        if (directory) Directory.CreateDirectory(path);
+        if (directory) Native.CreateNewDirectory(path);
         else using (File.Open(path, FileMode.CreateNew, FileAccess.Write)) { }
-        AddMembership(box, path);
+        Add(box, path);
         return path;
     }
 
-    public void Add(Box box, string path)
+    public void Add(Box box, string path, string? expectedIdentity = null)
     {
         path = System.IO.Path.GetFullPath(path);
-        if (!IsDesktop(path)) throw new IOException("只能收纳直接位于桌面的文件或文件夹。请先将文件放到桌面。");
-        if (Collected(path)) return;
+        if (!IsDesktop(path)) throw new IOException("只能收纳直接位于桌面的文件或文件夹。");
+        if (Collected(path)) throw new IOException("收纳盒已有同名项目，桌面文件已保留。");
+        string identity = Native.Identity(path);
+        if (identity.Length == 0 || expectedIdentity != null && expectedIdentity != identity)
+            throw new IOException("无法确认桌面项目，请重新选择。");
         if ((File.GetAttributes(path) & Mask) != 0)
             throw new IOException("该项目原本已隐藏或标记为系统项目，未收纳。");
-        AddMembership(box, path);
+        ChangeMembership(new[] { box }, () => Put(box, path, identity), box);
     }
 
-    private void AddMembership(Box box, string path)
+    private static void Put(Box box, string path, string identity)
     {
+        RemovePath(box, path);
         box.Paths.Add(path);
-        try { SaveEditedBox(box); }
-        catch { box.Paths.Remove(path); throw; }
+        box.ItemIdentities[path] = identity;
     }
 
-    public void Remove(Box box, string path)
+    private static void RemovePath(Box box, string path)
     {
-        path = box.Paths.FirstOrDefault(item => string.Equals(ItemPath(item), path, StringComparison.OrdinalIgnoreCase)) ?? path;
-        int index = box.Paths.IndexOf(path);
-        if (index < 0) return;
-        path = Restore(path);
-        index = box.Paths.IndexOf(path);
-        if (index < 0) return;
-        box.Paths.RemoveAt(index);
-        try { SaveEditedBox(box); }
+        box.Paths.RemoveAll(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+        box.ItemIdentities.Remove(path);
+    }
+
+    public void Remove(Box box, string path) =>
+        ChangeMembership(new[] { box }, () => RemovePath(box, path), box);
+
+    private void ChangeMembership(IEnumerable<Box> affected, Action change, Box? edited = null)
+    {
+        var before = affected.Select(box => (Box: box, Paths: new List<string>(box.Paths),
+            Ids: new Dictionary<string, string>(box.ItemIdentities, StringComparer.OrdinalIgnoreCase))).ToArray();
+        if (before.Length == 0) return;
+        try
+        {
+            change();
+            if (edited == null) Save();
+            else SaveEditedBox(edited);
+        }
         catch
         {
-            box.Paths.Insert(index, path);
+            foreach (var item in before)
+            {
+                item.Box.Paths = item.Paths;
+                item.Box.ItemIdentities = item.Ids;
+            }
             throw;
         }
     }
@@ -271,132 +293,37 @@ public sealed class Storage
     public void Transfer(Box source, Box target, IEnumerable<string> paths)
     {
         var selected = paths.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var moved = source.Paths.Where(path => selected.Contains(ItemPath(path))).ToArray();
+        var moved = source.Paths.Where(path => ItemPath(source, path) is string actual && selected.Contains(actual)).ToArray();
         if (moved.Length == 0) return;
-        var original = source.Paths.ToArray();
-        int targetCount = target.Paths.Count;
-        source.Paths.RemoveAll(moved.ToHashSet().Contains);
-        target.Paths.AddRange(moved);
-        try { SaveEditedBox(target); }
-        catch
+        ChangeMembership(new[] { source, target }, () =>
         {
-            source.Paths.Clear();
-            source.Paths.AddRange(original);
-            target.Paths.RemoveRange(targetCount, moved.Length);
-            throw;
-        }
+            foreach (var path in moved)
+            {
+                Put(target, path, source.ItemIdentities[path]);
+                RemovePath(source, path);
+            }
+        }, target);
     }
 
     public void TrackRename(string oldPath, string newPath)
     {
-        var entry = FindEntry(oldPath);
-        if (entry?.StoredPath != null) return; // This desktop path is reserved for recovery.
-        if (entry != null) { entry.Path = newPath; SaveJournal(); }
-        UpdateMembershipPaths(oldPath, newPath);
-        Renamed?.Invoke(newPath);
+        if (!IsDesktop(newPath) || !IsDesktop(oldPath) || oldPath == newPath) return;
+        UpdateMembershipPaths(oldPath, newPath, Native.Identity(newPath));
     }
 
-    private void UpdateMembershipPaths(string oldPath, string newPath)
+    private void UpdateMembershipPaths(string oldPath, string newPath, string identity, bool recovery = false)
     {
-        if (oldPath == newPath) return;
-        var changes = new List<(Box Box, int Index, string Path)>();
-        foreach (var box in Config.Boxes.Concat(Config.ClosedBoxes))
-            for (int i = 0; i < box.Paths.Count; i++)
-                if (string.Equals(box.Paths[i], oldPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    changes.Add((box, i, box.Paths[i]));
-                    box.Paths[i] = newPath;
-                }
-        if (changes.Count == 0) return;
-        try { Save(); }
-        catch
+        if (identity.Length == 0) return;
+        var affected = Config.Boxes.Concat(Config.ClosedBoxes).Where(box =>
+            box.Paths.Contains(oldPath, StringComparer.OrdinalIgnoreCase) &&
+            (box.ItemIdentities.TryGetValue(oldPath, out var id) ? id == identity : recovery)).ToArray();
+        ChangeMembership(affected, () =>
         {
-            foreach (var change in changes) change.Box.Paths[change.Index] = change.Path;
-            throw;
-        }
-    }
-
-    private string? Resolve(RecoveryItem item)
-    {
-        if ((File.Exists(item.Path) || Directory.Exists(item.Path)) &&
-            (item.Identity.Length == 0 || Native.Identity(item.Path) == item.Identity)) return item.Path;
-        if (item.Identity.Length == 0) return null;
-        foreach (string desktop in Desktops.Where(Directory.Exists))
-            foreach (string path in Directory.EnumerateFileSystemEntries(desktop))
-                if (Native.Identity(path) == item.Identity) return path;
-        return null;
-    }
-
-    public string Restore(string path)
-    {
-        var item = FindEntry(path);
-        if (item == null) return path;
-        if (item.StoredPath != null)
-        {
-            string? actual = ResolveStored(item);
-            string returned = item.ReturnPath ?? path;
-            if (actual != null)
+            foreach (var box in affected)
             {
-                returned = ReturnDestination(path, actual);
-                item.ReturnPath = returned;
-                SaveJournal();
-                MoveItem(actual, returned);
+                RemovePath(box, oldPath);
+                Put(box, newPath, identity);
             }
-            else if (!Exists(returned))
-            {
-                // Keep the record if the user moved the item outside the managed folder.
-                return path;
-            }
-            UpdateMembershipPaths(path, returned);
-            ForgetEntry(item);
-            return returned;
-        }
-        string? resolved = Resolve(item);
-        if (resolved != null)
-        {
-            var attributes = File.GetAttributes(resolved);
-            File.SetAttributes(resolved, (attributes & ~Mask) | (FileAttributes)item.OriginalBits);
-            Native.NotifyDesktopVisibility(resolved, (attributes & FileAttributes.Directory) != 0, visible: item.OriginalBits == 0);
-            if (!string.Equals(resolved, path, StringComparison.OrdinalIgnoreCase)) TrackRename(path, resolved);
-        }
-        else
-        {
-            // Retain the recovery record if a file was moved outside the watched desktop.
-            return path;
-        }
-        ForgetEntry(item);
-        return resolved;
-    }
-
-    private static string? ResolveStored(RecoveryItem item)
-    {
-        string stored = item.StoredPath!;
-        if (Exists(stored)) return stored; // Editors may replace a file when saving it.
-        string folder = Path.GetDirectoryName(stored)!;
-        if (item.Identity.Length == 0 || !Directory.Exists(folder)) return null;
-        return Directory.EnumerateFileSystemEntries(folder).FirstOrDefault(path => Native.Identity(path) == item.Identity);
-    }
-
-    private string ReturnDestination(string original, string actual)
-    {
-        string parent = Path.GetDirectoryName(original)!;
-        string name = Path.GetFileName(actual);
-        string path = Path.Combine(parent, name);
-        string extension = Directory.Exists(actual) ? "" : Path.GetExtension(name);
-        string stem = name[..(name.Length - extension.Length)];
-        for (int suffix = 2; Exists(path) || (Tracks(path) && !string.Equals(path, original, StringComparison.OrdinalIgnoreCase)); suffix++)
-            path = Path.Combine(parent, $"{stem} ({suffix}){extension}");
-        return path;
-    }
-
-    public List<string> RestoreAll()
-    {
-        var errors = new List<string>();
-        foreach (var item in Journal.ToArray())
-        {
-            try { Restore(item.Path); }
-            catch (Exception ex) { errors.Add(System.IO.Path.GetFileName(item.Path) + "：" + ex.Message); }
-        }
-        return errors;
+        });
     }
 }

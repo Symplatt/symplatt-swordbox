@@ -7,7 +7,6 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
-using Microsoft.VisualBasic.FileIO;
 
 namespace SwordBox;
 
@@ -26,11 +25,12 @@ public sealed class DesktopBox : Form
     private readonly DesktopManager manager;
     private readonly Panel header = new() { Dock = DockStyle.Top, Height = 42 };
     private readonly Label title = new() { AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly Label status = new() { Dock = DockStyle.Bottom, Height = 26, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(14, 0, 0, 0) };
+    private readonly Label status = new() { Dock = DockStyle.Bottom, Height = 26, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(17, 0, 0, 0) };
     private readonly Label empty = new() { Text = "拖入桌面文件，或点击 + 新建", AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, BackColor = Table };
     private readonly Panel content = new() { Dock = DockStyle.Fill, Padding = new Padding(10, 0, 10, 0) };
     private readonly GlyphButton add, menuButton, closeButton;
-    private string signature = "";
+    private List<DesktopFile> displayed = new();
+    internal IReadOnlyList<DesktopFile> DisplayedFiles => displayed;
     private Native.Point down;
     private Native.Rect original;
     private bool moving;
@@ -76,6 +76,7 @@ public sealed class DesktopBox : Form
             control.MouseDown += StartMove; control.MouseMove += MovePointer; control.MouseUp += StopPointer;
         }
         status.Font = new Font(Font.FontFamily, 8f); status.ForeColor = Muted;
+        status.Height = Math.Max(status.Height, status.Font.Height + 6);
         MouseDown += (_, e) =>
         {
             var edge = ResizeEdge(e.Location);
@@ -143,7 +144,7 @@ public sealed class DesktopBox : Form
             {
                 e.Effect = DesktopDropEffect(e);
                 if (e.Effect != DragDropEffects.None && e.Data?.GetData(DataFormats.FileDrop) is string[] paths)
-                    Collect(paths);
+                    Collect(paths.Select(path => (path, (string?)null)));
             };
         }
         KeyPreview = true;
@@ -167,7 +168,7 @@ public sealed class DesktopBox : Form
         Files.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
         Files.GridColor = Color.FromArgb(50, 50, 50);
         Files.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None; Files.EnableHeadersVisualStyles = false;
-        Files.ColumnHeadersHeight = 34; Files.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+        Files.ColumnHeadersHeight = Math.Max(34, Font.Height + 8); Files.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
         Files.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle { BackColor = Color.FromArgb(36, 36, 36), ForeColor = Muted, Font = new Font(Font.FontFamily, 8.5f), Padding = new Padding(7, 0, 0, 0), SelectionBackColor = Color.FromArgb(36, 36, 36), SelectionForeColor = ForeColor };
         Files.DefaultCellStyle = new DataGridViewCellStyle { BackColor = Table, ForeColor = ForeColor, SelectionBackColor = Color.FromArgb(47, 64, 85), SelectionForeColor = ForeColor, Padding = new Padding(7, 8, 7, 8), WrapMode = DataGridViewTriState.True };
         Files.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
@@ -176,7 +177,8 @@ public sealed class DesktopBox : Form
         {
             Name = "Name", HeaderText = "名称", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
             MinimumWidth = 251, SortMode = DataGridViewColumnSortMode.Programmatic,
-            DefaultCellStyle = new DataGridViewCellStyle { Padding = new Padding(39, 8, 7, 8) }
+            DefaultCellStyle = new DataGridViewCellStyle { Padding = new Padding(Math.Max(39,
+                FileIconInset + SystemInformation.SmallIconSize.Width + 6), 8, 7, 8) }
         });
         Files.Columns["Name"]!.HeaderCell.Style.Padding = new Padding(FileIconInset - 4, 0, 0, 0);
         Files.CellPainting += (_, e) =>
@@ -190,9 +192,21 @@ public sealed class DesktopBox : Form
             graphics.Restore(state);
             e.Handled = true;
         };
-        Files.Columns.Add(new DataGridViewTextBoxColumn { Name = "Modified", HeaderText = "修改日期", Width = 146, MinimumWidth = 140, SortMode = DataGridViewColumnSortMode.Programmatic });
-        Files.Columns.Add(new DataGridViewTextBoxColumn { Name = "Created", HeaderText = "创建日期", Width = 146, MinimumWidth = 140, SortMode = DataGridViewColumnSortMode.Programmatic });
-        Files.Columns.Add(new DataGridViewTextBoxColumn { Name = "Type", HeaderText = "类型", Width = 125, MinimumWidth = 100, SortMode = DataGridViewColumnSortMode.Programmatic });
+        // Dates may wrap before the time, but must fit the full day at high DPI.
+        int dateWidth = Math.Max(140, TextRenderer.MeasureText("0000/00/00", Font).Width +
+            Files.DefaultCellStyle.Padding.Horizontal + 6);
+        foreach (var (name, label) in new[] { ("Modified", "修改日期"), ("Created", "创建日期") })
+            Files.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = name, HeaderText = label, MinimumWidth = dateWidth, Width = Math.Max(dateWidth, 146),
+                SortMode = DataGridViewColumnSortMode.Programmatic
+            });
+        Files.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "Type", HeaderText = "类型", MinimumWidth = 100,
+            Width = Math.Max(125, TextRenderer.MeasureText("XXXX XXX 文档", Font).Width + 20),
+            SortMode = DataGridViewColumnSortMode.Programmatic
+        });
         foreach (var name in new[] { "Modified", "Created", "Type" }) Files.Columns[name]!.DefaultCellStyle.ForeColor = Muted;
         Files.Columns["Modified"]!.Visible = Box.ShowModified;
         Files.Columns["Created"]!.Visible = Box.ShowCreated;
@@ -225,10 +239,20 @@ public sealed class DesktopBox : Form
     }
     public void RefreshFiles(bool force = false)
     {
-        var rows = Box.Paths.Select(manager.Store.ItemPath).Where(p => File.Exists(p) || Directory.Exists(p)).Select(p => { try { return new DesktopFile(p); } catch { return null; } }).Where(f => f != null).Cast<DesktopFile>().ToList();
-        string next = string.Join("|", rows.Select(f => f.Path + f.Modified.Ticks + f.Created.Ticks));
-        if (!force && signature == next) return; signature = next;
-        var selected = Selected().Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var rows = new List<DesktopFile>();
+        foreach (string path in Box.Paths)
+        {
+            if (manager.Store.ItemPath(Box, path) == null) continue;
+            try { rows.Add(new DesktopFile(path, Box.ItemIdentities[path])); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        if (!force && rows.Count == displayed.Count && rows.Zip(displayed).All(pair =>
+                pair.First.Path == pair.Second.Path && pair.First.Identity == pair.Second.Identity &&
+                pair.First.Modified == pair.Second.Modified && pair.First.Created == pair.Second.Created))
+            return;
+        var current = rows;
+        grid.CancelGesture();
+        var selected = Selected().Select(f => (f.Path, f.Identity)).ToHashSet();
         Func<DesktopFile, object> sort = Box.Sort switch { "Modified" => f => f.Modified, "Created" => f => f.Created, "Type" => f => f.Type, _ => f => f.Name };
         var grouped = rows.OrderBy(file => !file.IsFolder);
         if (Box.GroupByType)
@@ -246,15 +270,16 @@ public sealed class DesktopBox : Form
             var row = Files.Rows[index];
             row.Tag = file; row.ContextMenuStrip = fileMenu; row.Cells[0].ToolTipText = file.Path;
         }
-        Files.ClearSelection(); foreach (DataGridViewRow row in Files.Rows) row.Selected = row.Tag is DesktopFile f && selected.Contains(f.Path);
+        Files.ClearSelection(); foreach (DataGridViewRow row in Files.Rows) row.Selected = row.Tag is DesktopFile f && selected.Contains((f.Path, f.Identity));
         foreach (DataGridViewColumn column in Files.Columns) column.HeaderCell.SortGlyphDirection = column.Name == Box.Sort ? Box.Descending ? SortOrder.Descending : SortOrder.Ascending : SortOrder.None;
         Files.ResumeLayout(); empty.Visible = rows.Count == 0; status.Text = rows.Count + " 个项目";
+        displayed = current;
     }
     private IEnumerable<DesktopFile> Selected() => Files.SelectedRows.Cast<DataGridViewRow>().Select(r => r.Tag).OfType<DesktopFile>();
-    public void Collect(IEnumerable<string> paths)
+    private void Collect(IEnumerable<(string Path, string? Identity)> paths)
     {
         var errors = new List<string>();
-        foreach (string path in paths) try { manager.Store.Add(Box, path); } catch (Exception ex) { errors.Add(Path.GetFileName(path) + "：" + ex.Message); }
+        foreach (var (path, id) in paths) try { manager.Store.Add(Box, path, id); } catch (Exception ex) { errors.Add(Path.GetFileName(path) + "：" + ex.Message); }
         manager.RefreshAll(); if (errors.Count > 0) manager.Error(string.Join("\n", errors));
     }
     private void RemoveSelected() => RemoveFiles(Selected().Select(file => file.Path).ToArray());
@@ -269,14 +294,18 @@ public sealed class DesktopBox : Form
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (Files.ContainsFocus)
+        if (Files.ContainsFocus && Native.GetForegroundWindow() == Handle)
         {
-            if (keyData == Keys.Delete) { DeleteSelected(); return true; }
+            if (keyData == Keys.Delete)
+            {
+                DeleteSelected();
+                return true;
+            }
             if (keyData == Keys.F2)
             {
                 var files = Selected().ToArray();
                 if (files.Length == 1) EditItemName("重命名", "确定", files[0].Name, files[0].IsFolder,
-                    name => manager.Store.RenameItem(files[0].Path, name));
+                    name => manager.Store.RenameItem(Box, files[0], name));
                 return true;
             }
         }
@@ -285,16 +314,26 @@ public sealed class DesktopBox : Form
 
     private void DeleteSelected()
     {
+        var selected = Selected().ToArray();
+        if (selected.Length == 0) return;
+        string names = string.Join("\n", selected.Take(8).Select(file => file.Name));
+        if (selected.Length > 8) names += $"\n… 共 {selected.Length} 个项目";
+        if (MessageBox.Show(this, "将以下项目移入回收站？\n\n" + names, "删除文件",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+
         var errors = new List<string>();
-        foreach (var file in Selected().ToArray())
+        foreach (var file in selected)
         {
             try
             {
-                if (file.IsFolder) FileSystem.DeleteDirectory(file.Path, UIOption.AllDialogs, RecycleOption.SendToRecycleBin);
-                else FileSystem.DeleteFile(file.Path, UIOption.AllDialogs, RecycleOption.SendToRecycleBin);
-                manager.Store.Remove(Box, file.Path);
+                manager.Store.RequireCurrent(Box, file);
+                if (!RecycleBin.Send(file, Handle)) break;
+                if (Native.Identity(file.Path) == file.Identity)
+                    throw new IOException("Windows 未能移入回收站。");
+                if (Box.ItemIdentities.GetValueOrDefault(file.Path) == file.Identity)
+                    manager.Store.Remove(Box, file.Path);
             }
-            catch (OperationCanceledException) { break; }
             catch (Exception ex) { errors.Add(file.Name + "：" + ex.Message); }
         }
         manager.RefreshAll();
@@ -307,13 +346,18 @@ public sealed class DesktopBox : Form
     }
     private void OpenFile(DesktopFile file)
     {
-        try { Process.Start(new ProcessStartInfo(file.Path) { UseShellExecute = true }); }
+        try
+        {
+            manager.Store.RequireCurrent(Box, file);
+            Process.Start(new ProcessStartInfo(file.Path) { UseShellExecute = true });
+        }
         catch (Exception ex) { manager.Error(ex.Message); }
     }
     public void PickFiles()
     {
         using var picker = new DesktopPicker(manager.Store);
-        if (picker.ShowDialog(this) == DialogResult.OK) Collect(picker.Chosen);
+        if (picker.ShowDialog(this) == DialogResult.OK)
+            Collect(picker.Chosen.Select(file => (file.Path, (string?)file.Identity)));
     }
     private readonly ContextMenuStrip newMenu = new();
     private void CreateItem(string name, bool directory = false) =>

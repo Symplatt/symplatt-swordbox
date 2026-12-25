@@ -11,7 +11,11 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot '恢复桌面图标.cmd') -Desti
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot '移除桌面右键入口.cmd') -Destination $releasePath -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot '注册桌面入口.cmd') -Destination $releasePath -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CHANGELOG.md') -Destination $releasePath -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'assets') -Destination $releasePath -Recurse -Force
+$releaseAssets = Join-Path $releasePath 'assets'
+New-Item -ItemType Directory -Path $releaseAssets -Force | Out-Null
+$preview = [regex]::Match((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Raw -Encoding utf8), 'assets/swordbox-[\d.]+\.png').Value
+if (-not $preview) { throw 'README preview missing.' }
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot $preview) -Destination $releaseAssets -Force
 $zipPath = Join-Path $PSScriptRoot "dist\辛普莱特的万剑匣-$version-win-x64.zip"
 Compress-Archive -LiteralPath $releasePath -DestinationPath $zipPath -Force
 Write-Output $zipPath
